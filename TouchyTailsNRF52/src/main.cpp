@@ -18,7 +18,7 @@
 #define CHAR_UUID16      0xAB01
 
 // Pins: Arduino pin numbers of the variant, NOT raw GPIO numbers. Check your pinout.
-#define MOTOR_PIN        2          // PWM out to motor MOSFET/driver (gate needs a pulldown!)
+#define MOTOR_PIN        3          // PWM out to motor MOSFET/driver (gate needs a pulldown!)
 #define LED_PIN          LED_BUILTIN
 #define LED_ON_LEVEL     HIGH       // set LOW if your board's LED is active-low
 
