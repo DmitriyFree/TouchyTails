@@ -1,146 +1,277 @@
 // TouchyTails - nRF52840 Super Mini (nice!nano compatible), battery-powered port
 // Framework: Arduino, Adafruit nRF52 core (Bluefruit52Lib, SoftDevice S140, FreeRTOS)
 //
-// Power design: fully event-driven. loop() is suspended, there is no polling and no delay().
-// Everything runs from BLE callbacks and FreeRTOS software timers, so the CPU sits in
-// WFE sleep (a few uA) between BLE connection events.
+// Fully event-driven: loop() is suspended, no polling and no delay() in the hot path.
+// Everything runs from BLE callbacks and FreeRTOS software timers, so the CPU sleeps
+// between BLE connection events.
 
 #include <Arduino.h>
 #include <bluefruit.h>
+#include <nrf_gpio.h>
 #include <string.h>
 #include <stdlib.h>
 
 // ==== CONFIG ====
 #define DEVICE_NAME      "TouchyTails"
-// Same UUIDs as before (0000ab00-0000-1000-8000-00805f9b34fb / ...ab01...), as 16-bit
-// shorthand. Equivalent for hosts, and keeps the advertising packet small.
+// Same UUIDs as the ESP32 version (0000ab00-0000-1000-8000-00805f9b34fb / ...ab01...),
+// as 16-bit shorthand: equivalent for hosts and keeps the advertising packet small.
 #define SERVICE_UUID16   0xAB00
 #define CHAR_UUID16      0xAB01
 
-// Pins: Arduino pin numbers of the variant, NOT raw GPIO numbers. Check your pinout.
-#define MOTOR_PIN        3          // PWM out to motor MOSFET/driver (gate needs a pulldown!)
-#define LED_PIN          LED_BUILTIN
-#define LED_ON_LEVEL     HIGH       // set LOW if your board's LED is active-low
+// ---- Pins ----
+#define MOTOR_PIN        3          // Arduino pin number (D3) -> motor MOSFET/driver (gate pulldown!)
+#define LED_R_GPIO       NRF_GPIO_PIN_MAP(0, 26)   // onboard RGB LED, raw nRF GPIOs, active low
+#define LED_G_GPIO       NRF_GPIO_PIN_MAP(0, 30)
+#define LED_B_GPIO       NRF_GPIO_PIN_MAP(0, 6)
+#define LED_ON_LEVEL     0
 
-// Behaviour (unchanged from ESP32 version)
+// ---- Behaviour (as on the ESP32 version) ----
 #define DURATION_LIMIT   500        // ms: motor off if no new value arrives
 #define WATCHDOG_LIMIT   6000       // ms: drop link if host silent (it pings every 2 s)
+#define MOTOR_SCALE      0.7f       // global strength: host value 1.0 -> 70% duty. Applies to
+                                    // everything incl. the boot buzz. 1.0f = full power.
 
-// ---- Power knobs ----
-#define TX_POWER_DBM         0      // -8..+8; lower saves a little, costs range
-// Connection params requested from the host (host may override). Units: 1.25 ms.
-// Write latency to the motor is roughly one connection interval, so 20-40 ms is fine.
+// ---- Radio / power ----
+#define TX_POWER_DBM         0      // -40..+8. Raise to +4 / +8 if range is short (costs power).
+#define USE_DCDC             1      // saves ~30% radio current. Needs the DCDC inductor on the
+                                    // board; if BLE does not work at all, set 0.
+// Connection params requested from the host (it may override). Units: 1.25 ms.
 #define CONN_INTERVAL_MIN    16     // 20 ms
 #define CONN_INTERVAL_MAX    32     // 40 ms
 #define SLAVE_LATENCY        0      // >0 saves power but adds (latency+1)*interval of write delay
 #define SUPERVISION_TIMEOUT  400    // units of 10 ms -> 4 s
-// Advertising: fast for a while after boot/disconnect, then slow. Units: 0.625 ms.
+// Advertising intervals, units 0.625 ms: fast for a while, then slow.
 #define ADV_FAST_INTERVAL    160    // 100 ms
 #define ADV_SLOW_INTERVAL    1600   // 1 s
 #define ADV_FAST_TIMEOUT_S   30
-#define USE_DCDC             1      // nice!nano-style boards have the DCDC inductor. If BLE
-                                    // does not work at all after flashing, set this to 0.
-// Deep sleep: if there has been no BLE activity for this many minutes (counted from boot;
-// restarted by every connect, disconnect, ping and write), enter System OFF with no wake
-// source. Only the reset button (or a power cycle) brings it back. 0 = disabled.
+// Deep sleep: if there has been no BLE activity (connect, disconnect, ping, write) for this
+// many minutes, enter System OFF with no wake source. Reset button / power cycle revives it.
+// 0 = disabled.
 #define IDLE_OFF_MINUTES     10
-// Boot "sign of life": one vibration pulse (duty 0..1) plus the 3 LED blinks
+#define IDLE_POLL_MS         30000
+
+// ---- Boot sign of life ----
 #define BOOT_BUZZ_MS         500
-#define BOOT_BUZZ_DUTY       1.0f
+#define BOOT_BUZZ_DUTY       1.0f   // before MOTOR_SCALE
 
-// ---- Debug / LED ----
-#define DEBUG_SERIAL         0      // keep 0 on battery
-#define PING_BLINK           0      // 1 = tiny blink on every host ping (costs a few uA)
-#define ADV_BLINK_PERIOD_MS  4000   // blink period while waiting for a connection
+// ---- Battery indicator (LED color) ----
+#define BAT_BLINK_PERIOD_MS  10000  // blink period while connected
+#define BAT_GREEN_V          3.80f  // >= this: green  (about 50% or more)
+#define BAT_YELLOW_V         3.60f  // >= this: yellow (about 20-50%), below: red
+#define BAT_USB_V            4.35f  // above this VDDH is the USB rail, not the cell: white
 
-#if DEBUG_SERIAL
-  #define DBG(...) Serial.printf(__VA_ARGS__)
-#else
-  #define DBG(...)
-#endif
+#define DISCONNECT_BLINK     1      // blink a code after a link drop (see disconnectCb)
 
 // ==== BLE objects ====
 BLEService        svc(SERVICE_UUID16);
 BLECharacteristic chr(CHAR_UUID16);
 
 // ==== STATE ====
-static SoftwareTimer motorTimer, wdogTimer, ledTimer, advBlinkTimer, offTimer, bootBuzzTimer;
+static SoftwareTimer motorTimer, wdogTimer, ledTimer, batTimer, offTimer, bootBuzzTimer;
 static SemaphoreHandle_t motorMx;
 static volatile uint16_t connHandle = BLE_CONN_HANDLE_INVALID;
+static volatile uint32_t lastActivity = 0;
+static uint32_t motorGpio = 0;
 static bool pwmRunning = false;
+static uint8_t pwmDuty = 0;
 
-// ==== LED (status blinks) ====
-// A pattern is a list of durations in ms: ON, OFF, ON, OFF, ... (LED ends OFF).
-static const uint16_t SEQ_BOOT[]      = {80, 120, 80, 120, 80};  // 3 blinks: powered up
-static const uint16_t SEQ_CONNECTED[] = {40, 120, 40};           // 2 blinks: link established
-static const uint16_t SEQ_ADV[]       = {15};                    // 1 short blink: waiting for host
-static const uint16_t SEQ_WATCHDOG[]  = {400};                   // 1 long blink: dropped silent host
-static const uint16_t SEQ_PING[]      = {8};
+static inline void markActivity() { lastActivity = millis(); }
 
-static const uint16_t* ledSeq = nullptr;
+// ==== RGB LED (active low, raw GPIO) ====
+enum : uint8_t { C_OFF = 0, C_RED = 1, C_GREEN = 2, C_YELLOW = 3, C_BLUE = 4, C_MAGENTA = 5, C_CYAN = 6, C_WHITE = 7 };
+struct LedStep { uint8_t color; uint16_t ms; };   // sequence of steps; LED ends OFF
+
+static const uint32_t LED_GPIOS[3] = { LED_R_GPIO, LED_G_GPIO, LED_B_GPIO };
+
+static void setLed(uint8_t rgb) {
+  for (int i = 0; i < 3; i++) {
+    bool on = (rgb >> i) & 1;
+    nrf_gpio_pin_write(LED_GPIOS[i], on ? LED_ON_LEVEL : !LED_ON_LEVEL);
+  }
+}
+
+// Battery colors: GREEN good, YELLOW getting low, RED low, WHITE = on USB (level unknown),
+// MAGENTA = measurement failed.
+// Other blinks:
+//   boot:      3 white blinks, then battery color (long)       connected: 2 cyan blinks
+//   watchdog:  1 long red (silent host dropped)
+//   link lost: 5 red | host hung up: 4 yellow | other reason: 6 magenta
+//   idle sleep: 2 slow yellow
+static const LedStep SEQ_CONNECTED[]   = {{C_CYAN, 40}, {C_OFF, 120}, {C_CYAN, 40}};
+static const LedStep SEQ_WATCHDOG[]    = {{C_RED, 400}};
+static const LedStep SEQ_LINK_LOST[]   = {{C_RED, 60}, {C_OFF, 100}, {C_RED, 60}, {C_OFF, 100}, {C_RED, 60}, {C_OFF, 100}, {C_RED, 60}, {C_OFF, 100}, {C_RED, 60}};
+static const LedStep SEQ_HOST_HUNGUP[] = {{C_YELLOW, 60}, {C_OFF, 100}, {C_YELLOW, 60}, {C_OFF, 100}, {C_YELLOW, 60}, {C_OFF, 100}, {C_YELLOW, 60}};
+static const LedStep SEQ_DISC_OTHER[]  = {{C_MAGENTA, 60}, {C_OFF, 100}, {C_MAGENTA, 60}, {C_OFF, 100}, {C_MAGENTA, 60}, {C_OFF, 100}, {C_MAGENTA, 60}, {C_OFF, 100}, {C_MAGENTA, 60}, {C_OFF, 100}, {C_MAGENTA, 60}};
+
+static const LedStep* ledSeq = nullptr;
 static uint8_t ledLen = 0, ledIdx = 0;
 
-static inline void setLed(bool on) {
-  digitalWrite(LED_PIN, on ? LED_ON_LEVEL : !LED_ON_LEVEL);
-}
-
 static void ledStepCb(TimerHandle_t) {
-  if (ledIdx >= ledLen) { setLed(false); return; }
-  setLed((ledIdx & 1) == 0);               // even steps = ON, odd = OFF
-  ledTimer.setPeriod(ledSeq[ledIdx++]);    // re-arms the one-shot timer for this step
+  if (ledIdx >= ledLen) { setLed(C_OFF); return; }
+  const LedStep& st = ledSeq[ledIdx++];
+  setLed(st.color);
+  ledTimer.setPeriod(st.ms);               // re-arms the one-shot timer for this step
 }
 
-static void ledPlay(const uint16_t* seq, uint8_t len) {
+static void ledPlay(const LedStep* seq, uint8_t len) {
   ledSeq = seq; ledLen = len; ledIdx = 0;
   ledTimer.setPeriod(1);                   // kick: first step runs in the timer task
 }
 #define LED_PLAY(s) ledPlay(s, sizeof(s) / sizeof(s[0]))
 
-static void advBlinkCb(TimerHandle_t) { LED_PLAY(SEQ_ADV); }
+// ==== MOTOR (direct PWM0 driver: peripheral is only enabled while the motor runs) ====
+static uint16_t pwmSeq[2] __attribute__((aligned(4)));   // must live in RAM
 
-// ==== MOTOR ====
-// PWM peripheral is only enabled while the motor is actually running.
-static void motorSet(float value) {
-  int duty = (int)(value * 255.0f);
-  xSemaphoreTake(motorMx, portMAX_DELAY);
-  if (duty <= 0) {
-    if (pwmRunning) { HwPWM0.stop(); pwmRunning = false; }
-    digitalWrite(MOTOR_PIN, LOW);
-  } else {
-    if (!pwmRunning) { HwPWM0.begin(); pwmRunning = true; }
-    HwPWM0.writePin(MOTOR_PIN, duty);
+static void pwmStop() {
+  if (pwmRunning) {
+    NRF_PWM0->EVENTS_STOPPED = 0;
+    NRF_PWM0->TASKS_STOP = 1;
+    for (uint32_t i = 0; i < 20000 && !NRF_PWM0->EVENTS_STOPPED; i++) { }
+    NRF_PWM0->ENABLE = 0;
+    NRF_PWM0->PSEL.OUT[0] = 0xFFFFFFFFUL;  // disconnect pin from PWM
+    pwmRunning = false;
+    pwmDuty = 0;
   }
+  nrf_gpio_pin_clear(motorGpio);
+  nrf_gpio_cfg_output(motorGpio);
+}
+
+static void pwmSet(uint8_t duty) {         // 1..255
+  if (!pwmRunning) {
+    NRF_PWM0->PSEL.OUT[0] = motorGpio;
+    NRF_PWM0->PSEL.OUT[1] = 0xFFFFFFFFUL;
+    NRF_PWM0->PSEL.OUT[2] = 0xFFFFFFFFUL;
+    NRF_PWM0->PSEL.OUT[3] = 0xFFFFFFFFUL;
+    NRF_PWM0->MODE        = 0;             // up counter
+    NRF_PWM0->PRESCALER   = 6;             // 16 MHz / 64 = 250 kHz
+    NRF_PWM0->COUNTERTOP  = 255;           // 250 kHz / 256 = ~977 Hz
+    NRF_PWM0->LOOP        = 0;
+    NRF_PWM0->DECODER     = 0;             // common load, refresh count
+    NRF_PWM0->SEQ[0].PTR  = (uint32_t)pwmSeq;
+    NRF_PWM0->SEQ[0].CNT  = 1;
+    NRF_PWM0->SEQ[0].REFRESH  = 0;
+    NRF_PWM0->SEQ[0].ENDDELAY = 0;
+    NRF_PWM0->ENABLE      = 1;
+    pwmRunning = true;
+    pwmDuty = 0;
+  }
+  if (duty != pwmDuty) {
+    pwmSeq[0] = 0x8000 | duty;             // bit15 = polarity: pulse high for 'duty' counts
+    NRF_PWM0->EVENTS_SEQSTARTED[0] = 0;
+    NRF_PWM0->TASKS_SEQSTART[0] = 1;
+    pwmDuty = duty;
+  }
+}
+
+static void motorSet(float value) {        // value 0..1 as sent by the host
+  float d = value * MOTOR_SCALE * 255.0f + 0.5f;
+  int duty = d > 255.0f ? 255 : (int)d;
+  xSemaphoreTake(motorMx, portMAX_DELAY);
+  if (duty <= 0) pwmStop(); else pwmSet((uint8_t)duty);
   xSemaphoreGive(motorMx);
 }
 
 static void motorTimeoutCb(TimerHandle_t) { motorSet(0.0f); }
 
-// ==== OPTIONAL DEEP SLEEP ====
+// ==== BATTERY (VDDH/5 on the SAADC, no external wiring) ====
+static bool waitEvent(volatile uint32_t* ev) {
+  for (uint32_t i = 0; i < 200000; i++) if (*ev) return true;
+  return false;
+}
+
+// Returns VDDH in volts, or <0 on failure. With USB unplugged VDDH is the battery;
+// with USB plugged it shows the USB-side rail (typ. 4.5-5 V), not the cell.
+static float readVddh() {
+  static int16_t sample;
+  NRF_SAADC->ENABLE = 1;
+  NRF_SAADC->RESOLUTION = 2;               // 12 bit
+  NRF_SAADC->OVERSAMPLE = 0;
+  NRF_SAADC->CH[0].PSELP = SAADC_CH_PSELP_PSELP_VDDHDIV5;
+  NRF_SAADC->CH[0].PSELN = 0;
+  NRF_SAADC->CH[0].CONFIG = (SAADC_CH_CONFIG_TACQ_40us << SAADC_CH_CONFIG_TACQ_Pos);  // gain 1/6, int. 0.6 V ref, single-ended
+  NRF_SAADC->RESULT.PTR = (uint32_t)&sample;
+  NRF_SAADC->RESULT.MAXCNT = 1;
+
+  NRF_SAADC->EVENTS_CALIBRATEDONE = 0;
+  NRF_SAADC->TASKS_CALIBRATEOFFSET = 1;
+  bool ok = waitEvent(&NRF_SAADC->EVENTS_CALIBRATEDONE);
+
+  long acc = 0;
+  const int N = 8;
+  for (int i = 0; ok && i < N; i++) {
+    sample = 0;
+    NRF_SAADC->EVENTS_STARTED = 0;
+    NRF_SAADC->EVENTS_END = 0;
+    NRF_SAADC->EVENTS_STOPPED = 0;
+    NRF_SAADC->TASKS_START = 1;
+    ok = waitEvent(&NRF_SAADC->EVENTS_STARTED);
+    if (!ok) break;
+    NRF_SAADC->TASKS_SAMPLE = 1;
+    ok = waitEvent(&NRF_SAADC->EVENTS_END);
+    NRF_SAADC->TASKS_STOP = 1;
+    waitEvent(&NRF_SAADC->EVENTS_STOPPED);
+    acc += (sample > 0 ? sample : 0);
+  }
+  NRF_SAADC->ENABLE = 0;
+  if (!ok) return -1.0f;
+  // single-ended: full scale = 2^(12-1) = 2048 counts = 3.6 V at the input; VDDH = input * 5
+  return ((float)acc / N) * 3.6f * 5.0f / 2048.0f;
+}
+
+static uint8_t batteryColor() {
+  float v = readVddh();
+  if (v < 0)             return C_MAGENTA;
+  if (v > BAT_USB_V)     return C_WHITE;
+  if (v >= BAT_GREEN_V)  return C_GREEN;
+  if (v >= BAT_YELLOW_V) return C_YELLOW;
+  return C_RED;
+}
+
+// Boot: 3 white blinks (sign of life), pause, then the battery color for 0.4 s.
+static LedStep bootSeq[7];
+static void playBoot(uint8_t batColor) {
+  const LedStep s[7] = {{C_WHITE, 80}, {C_OFF, 120}, {C_WHITE, 80}, {C_OFF, 120}, {C_WHITE, 80}, {C_OFF, 250}, {batColor, 400}};
+  memcpy(bootSeq, s, sizeof(s));
+  ledPlay(bootSeq, 7);
+}
+
+// Every BAT_BLINK_PERIOD_MS while connected: one short blink in the battery color.
+// Skipped while the motor runs (the cell sags under load and would read low).
+static LedStep batSeq[1];
+static void batBlinkCb(TimerHandle_t) {
+  if (connHandle == BLE_CONN_HANDLE_INVALID || pwmRunning) return;
+  batSeq[0].color = batteryColor();
+  batSeq[0].ms = 40;
+  ledPlay(batSeq, 1);
+}
+
+// ==== DEEP SLEEP ====
 #if IDLE_OFF_MINUTES > 0
-static void offCb(TimerHandle_t) {
-  DBG("No host for %d min, entering System OFF\n", IDLE_OFF_MINUTES);
-  advBlinkTimer.stop();
+static void systemOff() {
+  batTimer.stop();
   ledTimer.stop();
   motorSet(0.0f);
   Bluefruit.Advertising.stop();
 
-  // Goodbye: 2 slow blinks so you can tell it went to sleep on purpose
+  // Goodbye: 2 slow yellow blinks so you can tell it went to sleep on purpose
   for (int i = 0; i < 2; i++) {
-    setLed(true);  delay(300);
-    setLed(false); delay(300);
+    setLed(C_YELLOW); delay(300);
+    setLed(C_OFF);    delay(300);
   }
 
-  // System OFF with no wake source configured and no RAM retention: ~1 uA at the chip.
-  // GPIOs keep their state (motor pin LOW, LED off). Only the reset pin or a power
-  // cycle brings it back, and it then boots from scratch (blinks + buzz).
+  // System OFF, no wake source configured, no RAM retention: ~1 uA at the chip.
+  // GPIOs keep their state (motor LOW, LED off). Only reset pin / power cycle brings it back.
   sd_power_system_off();
   while (1) { __WFE(); }                   // only reached if a debugger blocks System OFF
+}
+
+static void idleCheckCb(TimerHandle_t) {   // cheap poll, instead of resetting a timer per write
+  if ((uint32_t)(millis() - lastActivity) >= (uint32_t)IDLE_OFF_MINUTES * 60000UL) systemOff();
 }
 #endif
 
 // ==== BLE callbacks ====
 static void wdogCb(TimerHandle_t) {
-  DBG("Link silent, dropping connection\n");
   LED_PLAY(SEQ_WATCHDOG);
   if (connHandle != BLE_CONN_HANDLE_INVALID) Bluefruit.disconnect(connHandle);
 }
@@ -153,16 +284,9 @@ static void onWrite(uint16_t, BLECharacteristic*, uint8_t* data, uint16_t len) {
   buf[len] = 0;
 
   wdogTimer.reset();                       // any write, including ping, proves host is alive
-#if IDLE_OFF_MINUTES > 0
-  offTimer.reset();                        // ...and counts as activity for the idle-sleep timer
-#endif
+  markActivity();                          // ...and counts as activity for the idle-sleep check
 
-  if (strcmp(buf, "ping") == 0) {
-#if PING_BLINK
-    LED_PLAY(SEQ_PING);
-#endif
-    return;
-  }
+  if (strcmp(buf, "ping") == 0) return;
 
   float v = strtof(buf, nullptr);
   if (v < 0) return;
@@ -173,54 +297,51 @@ static void onWrite(uint16_t, BLECharacteristic*, uint8_t* data, uint16_t len) {
 
 static void connectCb(uint16_t handle) {
   connHandle = handle;
-  advBlinkTimer.stop();
-#if IDLE_OFF_MINUTES > 0
-  offTimer.reset();                        // activity: restart the idle-sleep countdown
-#endif
+  markActivity();
   wdogTimer.reset();
+  batTimer.reset();
   LED_PLAY(SEQ_CONNECTED);
-  DBG("Connected\n");
 }
 
 static void disconnectCb(uint16_t, uint8_t reason) {
   connHandle = BLE_CONN_HANDLE_INVALID;
   wdogTimer.stop();
+  batTimer.stop();
   motorTimer.stop();
   motorSet(0.0f);                          // never leave the motor running
-  advBlinkTimer.reset();
-#if IDLE_OFF_MINUTES > 0
-  offTimer.reset();
+  markActivity();
+#if DISCONNECT_BLINK
+  // Link-drop code. Our own watchdog drop already shows its long red blink (reason 0x16).
+  if (reason == BLE_HCI_CONNECTION_TIMEOUT)                     LED_PLAY(SEQ_LINK_LOST);   // 0x08: radio link lost
+  else if (reason == BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION) LED_PLAY(SEQ_HOST_HUNGUP); // 0x13: host closed it
+  else if (reason != BLE_HCI_LOCAL_HOST_TERMINATED_CONNECTION)  LED_PLAY(SEQ_DISC_OTHER);  // anything else
 #endif
-  DBG("Disconnected (reason 0x%02X), advertising again\n", reason);
-  // Advertising restarts automatically (restartOnDisconnect)
+  // Advertising restarts automatically (restartOnDisconnect); no blinking while inactive
 }
 
 // ==== SETUP ====
 void setup() {
-#if DEBUG_SERIAL
-  Serial.begin(115200);
-#endif
-
-  pinMode(LED_PIN, OUTPUT);
-  setLed(false);
-  pinMode(MOTOR_PIN, OUTPUT);
-  digitalWrite(MOTOR_PIN, LOW);
-
+  for (int i = 0; i < 3; i++) {            // LED off first, then drive it
+    nrf_gpio_pin_write(LED_GPIOS[i], !LED_ON_LEVEL);
+    nrf_gpio_cfg_output(LED_GPIOS[i]);
+  }
+  motorGpio = g_ADigitalPinMap[MOTOR_PIN]; // Arduino pin -> raw nRF GPIO
+  nrf_gpio_pin_clear(motorGpio);
+  nrf_gpio_cfg_output(motorGpio);
   motorMx = xSemaphoreCreateMutex();
-  HwPWM0.addPin(MOTOR_PIN);
-  HwPWM0.setResolution(8);
-  HwPWM0.setClockDiv(PWM_PRESCALER_PRESCALER_DIV_64);  // 16 MHz / 64 / 256 = ~1 kHz
+
+  uint8_t batColor = batteryColor();       // measured before the boot buzz loads the cell
 
   motorTimer.begin(DURATION_LIMIT, motorTimeoutCb, NULL, false);
   wdogTimer.begin(WATCHDOG_LIMIT, wdogCb, NULL, false);
   ledTimer.begin(1000, ledStepCb, NULL, false);
-  bootBuzzTimer.begin(BOOT_BUZZ_MS, motorTimeoutCb, NULL, false);  // reuses "motor off" callback
-  advBlinkTimer.begin(ADV_BLINK_PERIOD_MS, advBlinkCb, NULL, true);
+  bootBuzzTimer.begin(BOOT_BUZZ_MS, motorTimeoutCb, NULL, false);   // reuses "motor off" callback
+  batTimer.begin(BAT_BLINK_PERIOD_MS, batBlinkCb, NULL, true);
 #if IDLE_OFF_MINUTES > 0
-  offTimer.begin(IDLE_OFF_MINUTES * 60000UL, offCb, NULL, false);
+  offTimer.begin(IDLE_POLL_MS, idleCheckCb, NULL, true);
 #endif
 
-  Bluefruit.autoConnLed(false);            // otherwise the core blinks the LED on its own
+  Bluefruit.autoConnLed(false);            // otherwise the core blinks its own LED
   Bluefruit.begin(1, 0);                   // 1 peripheral link, no central
   Bluefruit.setTxPower(TX_POWER_DBM);
   Bluefruit.setName(DEVICE_NAME);
@@ -249,12 +370,12 @@ void setup() {
   Bluefruit.Advertising.setFastTimeout(ADV_FAST_TIMEOUT_S);
   Bluefruit.Advertising.start(0);          // 0 = advertise forever (fast, then slow)
 
-  LED_PLAY(SEQ_BOOT);                      // sign of life: 3 blinks...
+  playBoot(batColor);                      // sign of life: 3 white blinks + battery color...
   motorSet(BOOT_BUZZ_DUTY);                // ...and a short buzz
   bootBuzzTimer.reset();
-  advBlinkTimer.reset();
+  markActivity();
 #if IDLE_OFF_MINUTES > 0
-  offTimer.reset();
+  offTimer.reset();                        // starts the idle poll
 #endif
 
   suspendLoop();                           // nothing to poll: let the idle task sleep the CPU
