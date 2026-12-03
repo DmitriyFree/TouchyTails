@@ -33,6 +33,7 @@
 // ---- Motor ----
 #define MOTOR_PIN               3
 #define DURATION_LIMIT          500     // Stop motor if no new value arrives
+#define WATCHDOG_LIMIT          6000    // Disconnect if host is silent for 6 seconds
 #define MOTOR_SCALE             0.5f    // Host value 1.0 = 50% duty
 #define BOOT_BUZZ_MS            500
 #define BOOT_BUZZ_DUTY          1.0f
@@ -249,14 +250,9 @@ static void motorTimeoutCb(TimerHandle_t) {
 // ============================================================================
 
 static float readBatteryVoltage() {
-  // Enable the onboard battery voltage divider.
-  nrf_gpio_cfg_output(BAT_ENABLE_GPIO);
-  nrf_gpio_pin_clear(BAT_ENABLE_GPIO);
-  delay(2);
-
   analogReadResolution(12);
 
-  // Discard the first conversion after enabling the divider.
+  // Discard first conversion.
   analogRead(BAT_ADC_PIN);
   delay(2);
 
@@ -269,14 +265,11 @@ static float readBatteryVoltage() {
 
   const float average = accumulator / 16.0f;
 
-  // Reject implausible ADC readings.
   if (average < 100.0f || average > 4095.0f) {
     return -1.0f;
   }
 
-  // 12-bit ADC with nominal 3.6 V full-scale input.
   const float adcVoltage = average * 3.6f / 4095.0f;
-
   return adcVoltage * BAT_DIVIDER_RATIO;
 }
 
@@ -548,6 +541,9 @@ void setup() {
   motorMx = xSemaphoreCreateMutex();
 
   // Measure battery before the boot buzz loads the cell.
+  nrf_gpio_cfg_output(BAT_ENABLE_GPIO);
+  nrf_gpio_pin_clear(BAT_ENABLE_GPIO);
+
   const uint8_t batColor = batteryColor();
 
   // LED task and one-entry pattern queue.
