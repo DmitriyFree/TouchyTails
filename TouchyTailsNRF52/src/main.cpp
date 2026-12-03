@@ -1,9 +1,8 @@
 // TouchyTails - nRF52840 Super Mini (nice!nano compatible), battery-powered port
 // Framework: Arduino, Adafruit nRF52 core (Bluefruit52Lib, SoftDevice S140, FreeRTOS)
 //
-// Fully event-driven: loop() is suspended, no polling and no delay() in the hot path.
-// Everything runs from BLE callbacks and FreeRTOS software timers, so the CPU sleeps
-// between BLE connection events.
+// Event-driven: loop() is suspended, no polling. The CPU sleeps between BLE connection
+// events. LED patterns run in a small FreeRTOS task that sleeps until a pattern is requested.
 
 #include <Arduino.h>
 #include <bluefruit.h>
@@ -20,15 +19,18 @@
 
 // ---- Pins ----
 #define MOTOR_PIN        3          // Arduino pin number (D3) -> motor MOSFET/driver (gate pulldown!)
-#define LED_R_GPIO       NRF_GPIO_PIN_MAP(0, 26)   // onboard RGB LED, raw nRF GPIOs, active low
+#define LED_R_GPIO       NRF_GPIO_PIN_MAP(0, 13)   // onboard RGB LED, raw nRF GPIOs
 #define LED_G_GPIO       NRF_GPIO_PIN_MAP(0, 30)
 #define LED_B_GPIO       NRF_GPIO_PIN_MAP(0, 6)
-#define LED_ON_LEVEL     0
+#define LED_R_ON_LEVEL   0          // 0 = lit when the pin is LOW (active low)
+#define LED_G_ON_LEVEL   0
+#define LED_B_ON_LEVEL   0
+#define LED_SELFTEST     0          // 1 = at boot show red, green, blue, white (400 ms each)
 
 // ---- Behaviour (as on the ESP32 version) ----
 #define DURATION_LIMIT   500        // ms: motor off if no new value arrives
 #define WATCHDOG_LIMIT   6000       // ms: drop link if host silent (it pings every 2 s)
-#define MOTOR_SCALE      0.7f       // global strength: host value 1.0 -> 70% duty. Applies to
+#define MOTOR_SCALE      0.5f       // global strength: host value 1.0 -> 50% duty. Applies to
                                     // everything incl. the boot buzz. 1.0f = full power.
 
 // ---- Radio / power ----
@@ -67,7 +69,7 @@ BLEService        svc(SERVICE_UUID16);
 BLECharacteristic chr(CHAR_UUID16);
 
 // ==== STATE ====
-static SoftwareTimer motorTimer, wdogTimer, ledTimer, batTimer, offTimer, bootBuzzTimer;
+static SoftwareTimer motorTimer, wdogTimer, offTimer, bootBuzzTimer;
 static SemaphoreHandle_t motorMx;
 static volatile uint16_t connHandle = BLE_CONN_HANDLE_INVALID;
 static volatile uint32_t lastActivity = 0;
@@ -77,16 +79,17 @@ static uint8_t pwmDuty = 0;
 
 static inline void markActivity() { lastActivity = millis(); }
 
-// ==== RGB LED (active low, raw GPIO) ====
+// ==== RGB LED (raw GPIO, per-LED polarity) ====
 enum : uint8_t { C_OFF = 0, C_RED = 1, C_GREEN = 2, C_YELLOW = 3, C_BLUE = 4, C_MAGENTA = 5, C_CYAN = 6, C_WHITE = 7 };
 struct LedStep { uint8_t color; uint16_t ms; };   // sequence of steps; LED ends OFF
 
 static const uint32_t LED_GPIOS[3] = { LED_R_GPIO, LED_G_GPIO, LED_B_GPIO };
+static const uint8_t  LED_ON[3]    = { LED_R_ON_LEVEL, LED_G_ON_LEVEL, LED_B_ON_LEVEL };
 
 static void setLed(uint8_t rgb) {
   for (int i = 0; i < 3; i++) {
     bool on = (rgb >> i) & 1;
-    nrf_gpio_pin_write(LED_GPIOS[i], on ? LED_ON_LEVEL : !LED_ON_LEVEL);
+    nrf_gpio_pin_write(LED_GPIOS[i], on ? LED_ON[i] : !LED_ON[i]);
   }
 }
 
@@ -102,22 +105,6 @@ static const LedStep SEQ_WATCHDOG[]    = {{C_RED, 400}};
 static const LedStep SEQ_LINK_LOST[]   = {{C_RED, 60}, {C_OFF, 100}, {C_RED, 60}, {C_OFF, 100}, {C_RED, 60}, {C_OFF, 100}, {C_RED, 60}, {C_OFF, 100}, {C_RED, 60}};
 static const LedStep SEQ_HOST_HUNGUP[] = {{C_YELLOW, 60}, {C_OFF, 100}, {C_YELLOW, 60}, {C_OFF, 100}, {C_YELLOW, 60}, {C_OFF, 100}, {C_YELLOW, 60}};
 static const LedStep SEQ_DISC_OTHER[]  = {{C_MAGENTA, 60}, {C_OFF, 100}, {C_MAGENTA, 60}, {C_OFF, 100}, {C_MAGENTA, 60}, {C_OFF, 100}, {C_MAGENTA, 60}, {C_OFF, 100}, {C_MAGENTA, 60}, {C_OFF, 100}, {C_MAGENTA, 60}};
-
-static const LedStep* ledSeq = nullptr;
-static uint8_t ledLen = 0, ledIdx = 0;
-
-static void ledStepCb(TimerHandle_t) {
-  if (ledIdx >= ledLen) { setLed(C_OFF); return; }
-  const LedStep& st = ledSeq[ledIdx++];
-  setLed(st.color);
-  ledTimer.setPeriod(st.ms);               // re-arms the one-shot timer for this step
-}
-
-static void ledPlay(const LedStep* seq, uint8_t len) {
-  ledSeq = seq; ledLen = len; ledIdx = 0;
-  ledTimer.setPeriod(1);                   // kick: first step runs in the timer task
-}
-#define LED_PLAY(s) ledPlay(s, sizeof(s) / sizeof(s[0]))
 
 // ==== MOTOR (direct PWM0 driver: peripheral is only enabled while the motor runs) ====
 static uint16_t pwmSeq[2] __attribute__((aligned(4)));   // must live in RAM
@@ -227,6 +214,48 @@ static uint8_t batteryColor() {
   return C_RED;
 }
 
+// ==== LED TASK ====
+// Sleeps until a pattern is requested (ledPlay). While connected it also wakes every
+// BAT_BLINK_PERIOD_MS for one short blink in the battery color (skipped while the motor
+// runs, because the cell sags under load and would read low). A new pattern requested
+// while one is playing interrupts it and starts over.
+static TaskHandle_t ledTaskHandle = NULL;
+static const LedStep* volatile ledSeq = nullptr;
+static volatile uint8_t ledLen = 0;
+
+static void ledTask(void*) {
+  for (;;) {
+    bool linked = (connHandle != BLE_CONN_HANDLE_INVALID);
+    TickType_t wait = linked ? pdMS_TO_TICKS(BAT_BLINK_PERIOD_MS) : portMAX_DELAY;
+    if (ulTaskNotifyTake(pdTRUE, wait) == 0) {          // timed out: periodic battery blink
+      if (connHandle != BLE_CONN_HANDLE_INVALID && !pwmRunning) {
+        setLed(batteryColor());
+        vTaskDelay(pdMS_TO_TICKS(40));
+        setLed(C_OFF);
+      }
+      continue;
+    }
+    bool again;
+    do {
+      again = false;
+      const LedStep* seq = ledSeq;
+      uint8_t len = ledLen;
+      for (uint8_t i = 0; i < len; i++) {
+        setLed(seq[i].color);
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(seq[i].ms)) > 0) { again = true; break; }  // new pattern
+      }
+      setLed(C_OFF);
+    } while (again);
+  }
+}
+
+static void ledPlay(const LedStep* seq, uint8_t len) {
+  ledSeq = seq;
+  ledLen = len;
+  if (ledTaskHandle) xTaskNotifyGive(ledTaskHandle);
+}
+#define LED_PLAY(s) ledPlay(s, sizeof(s) / sizeof(s[0]))
+
 // Boot: 3 white blinks (sign of life), pause, then the battery color for 0.4 s.
 static LedStep bootSeq[7];
 static void playBoot(uint8_t batColor) {
@@ -235,21 +264,10 @@ static void playBoot(uint8_t batColor) {
   ledPlay(bootSeq, 7);
 }
 
-// Every BAT_BLINK_PERIOD_MS while connected: one short blink in the battery color.
-// Skipped while the motor runs (the cell sags under load and would read low).
-static LedStep batSeq[1];
-static void batBlinkCb(TimerHandle_t) {
-  if (connHandle == BLE_CONN_HANDLE_INVALID || pwmRunning) return;
-  batSeq[0].color = batteryColor();
-  batSeq[0].ms = 40;
-  ledPlay(batSeq, 1);
-}
-
 // ==== DEEP SLEEP ====
 #if IDLE_OFF_MINUTES > 0
 static void systemOff() {
-  batTimer.stop();
-  ledTimer.stop();
+  if (ledTaskHandle) vTaskSuspend(ledTaskHandle);
   motorSet(0.0f);
   Bluefruit.Advertising.stop();
 
@@ -299,14 +317,12 @@ static void connectCb(uint16_t handle) {
   connHandle = handle;
   markActivity();
   wdogTimer.reset();
-  batTimer.reset();
-  LED_PLAY(SEQ_CONNECTED);
+  LED_PLAY(SEQ_CONNECTED);                 // also makes the LED task start its 10 s battery cycle
 }
 
 static void disconnectCb(uint16_t, uint8_t reason) {
   connHandle = BLE_CONN_HANDLE_INVALID;
   wdogTimer.stop();
-  batTimer.stop();
   motorTimer.stop();
   motorSet(0.0f);                          // never leave the motor running
   markActivity();
@@ -322,9 +338,14 @@ static void disconnectCb(uint16_t, uint8_t reason) {
 // ==== SETUP ====
 void setup() {
   for (int i = 0; i < 3; i++) {            // LED off first, then drive it
-    nrf_gpio_pin_write(LED_GPIOS[i], !LED_ON_LEVEL);
+    nrf_gpio_pin_write(LED_GPIOS[i], !LED_ON[i]);
     nrf_gpio_cfg_output(LED_GPIOS[i]);
   }
+#if LED_SELFTEST
+  { const uint8_t order[] = {C_RED, C_GREEN, C_BLUE, C_WHITE};
+    for (uint8_t c : order) { setLed(c); delay(400); setLed(C_OFF); delay(200); } }
+#endif
+
   motorGpio = g_ADigitalPinMap[MOTOR_PIN]; // Arduino pin -> raw nRF GPIO
   nrf_gpio_pin_clear(motorGpio);
   nrf_gpio_cfg_output(motorGpio);
@@ -332,11 +353,11 @@ void setup() {
 
   uint8_t batColor = batteryColor();       // measured before the boot buzz loads the cell
 
+  xTaskCreate(ledTask, "led", 256, NULL, 2, &ledTaskHandle);   // 256 words = 1 KB stack
+
   motorTimer.begin(DURATION_LIMIT, motorTimeoutCb, NULL, false);
   wdogTimer.begin(WATCHDOG_LIMIT, wdogCb, NULL, false);
-  ledTimer.begin(1000, ledStepCb, NULL, false);
   bootBuzzTimer.begin(BOOT_BUZZ_MS, motorTimeoutCb, NULL, false);   // reuses "motor off" callback
-  batTimer.begin(BAT_BLINK_PERIOD_MS, batBlinkCb, NULL, true);
 #if IDLE_OFF_MINUTES > 0
   offTimer.begin(IDLE_POLL_MS, idleCheckCb, NULL, true);
 #endif
