@@ -41,10 +41,30 @@
 // ---- Power ----
 #define USE_DCDC                1
 
-// Enter System OFF after this many minutes without BLE activity.
-// Set to 0 to disable.
+// Select the idle power strategy:
+//   POWER_MODE_SYSTEM_OFF   = original behavior: enter System OFF after inactivity.
+//   POWER_MODE_PERIODIC_ADV = stay in System ON sleep and periodically advertise.
+#define POWER_MODE_SYSTEM_OFF   0
+#define POWER_MODE_PERIODIC_ADV 1
+#define POWER_MODE              POWER_MODE_PERIODIC_ADV
+
+// Periodic advertising: one 15-second discovery window every 10 minutes.
+#define ADV_WINDOW_MS           15000UL
+#define ADV_SLEEP_MS            585000UL  // 9m45s sleep + 15s advertising = 10m cycle
+
+// Original System OFF strategy (used only when POWER_MODE_SYSTEM_OFF is selected).
 #define IDLE_OFF_MINUTES        10
 #define IDLE_POLL_MS            30000
+
+// Battery-divider control:
+// 1 = drive P0.14 LOW only while sampling, then release to high impedance.
+//     Never drive P0.14 HIGH.
+// 0 = leave P0.14 LOW continuously (conservative fallback).
+#define BAT_DIVIDER_HIGH_Z_AFTER_READ 1
+
+#if (POWER_MODE != POWER_MODE_SYSTEM_OFF) && (POWER_MODE != POWER_MODE_PERIODIC_ADV)
+#error "Invalid POWER_MODE selection"
+#endif
 
 // ---- RGBW LEDs ----
 // Board-specific pinout. All four channels are active LOW.
@@ -85,6 +105,11 @@ static SoftwareTimer motorTimer;
 static SoftwareTimer wdogTimer;
 static SoftwareTimer offTimer;
 static SoftwareTimer bootBuzzTimer;
+
+// Used only by POWER_MODE_PERIODIC_ADV.
+static SoftwareTimer advWindowTimer;
+static SoftwareTimer advSleepTimer;
+static volatile bool advertisingWindowActive = false;
 
 static SemaphoreHandle_t motorMx;
 
@@ -249,7 +274,22 @@ static void motorTimeoutCb(TimerHandle_t) {
 // BATTERY
 // ============================================================================
 
+static void batteryDividerEnable() {
+  // P0.14 LOW enables the battery measurement path.
+  nrf_gpio_cfg_output(BAT_ENABLE_GPIO);
+  nrf_gpio_pin_clear(BAT_ENABLE_GPIO);
+  delay(2);
+}
+
+static void batteryDividerDisable() {
+#if BAT_DIVIDER_HIGH_Z_AFTER_READ
+  // Release P0.14 to high impedance. Do NOT drive it HIGH.
+  nrf_gpio_cfg_input(BAT_ENABLE_GPIO, NRF_GPIO_PIN_NOPULL);
+#endif
+}
+
 static float readBatteryVoltage() {
+  batteryDividerEnable();
   analogReadResolution(12);
 
   // Discard first conversion.
@@ -264,13 +304,16 @@ static float readBatteryVoltage() {
   }
 
   const float average = accumulator / 16.0f;
+  float voltage = -1.0f;
 
-  if (average < 100.0f || average > 4095.0f) {
-    return -1.0f;
+  if (average >= 100.0f && average <= 4095.0f) {
+    const float adcVoltage = average * 3.6f / 4095.0f;
+    voltage = adcVoltage * BAT_DIVIDER_RATIO;
   }
 
-  const float adcVoltage = average * 3.6f / 4095.0f;
-  return adcVoltage * BAT_DIVIDER_RATIO;
+  // Leave P0.14 high-impedance between measurements when enabled.
+  batteryDividerDisable();
+  return voltage;
 }
 
 static uint8_t batteryColor() {
@@ -304,6 +347,18 @@ static void ledTask(void*) {
   for (;;) {
     // Wait for a pattern or the next battery indication.
     if (active.seq == nullptr) {
+#if POWER_MODE == POWER_MODE_PERIODIC_ADV
+      // During the long interval with advertising stopped and no connection,
+      // block indefinitely. The next advertising window wakes this task.
+      const bool radioActive =
+        advertisingWindowActive || (connHandle != BLE_CONN_HANDLE_INVALID);
+
+      if (!radioActive) {
+        xQueueReceive(ledQueue, &active, portMAX_DELAY);
+        continue;
+      }
+#endif
+
       const TickType_t now = xTaskGetTickCount();
 
       const TickType_t wait =
@@ -386,7 +441,7 @@ static void playBoot(uint8_t batColor) {
 // DEEP SLEEP
 // ============================================================================
 
-#if IDLE_OFF_MINUTES > 0
+#if (POWER_MODE == POWER_MODE_SYSTEM_OFF) && (IDLE_OFF_MINUTES > 0)
 
 static void systemOff() {
   if (ledTaskHandle) {
@@ -405,6 +460,10 @@ static void systemOff() {
     delay(300);
   }
 
+  // P0.14 has been released to high impedance by the battery-read routine
+  // when BAT_DIVIDER_HIGH_Z_AFTER_READ is enabled.
+  batteryDividerDisable();
+
   // No wake source configured. Reset button or power cycle revives the device.
   sd_power_system_off();
 
@@ -419,6 +478,50 @@ static void idleCheckCb(TimerHandle_t) {
   if (idleTime >= (uint32_t)IDLE_OFF_MINUTES * 60000UL) {
     systemOff();
   }
+}
+
+#endif
+
+// ============================================================================
+// PERIODIC ADVERTISING POWER MODE
+// ============================================================================
+
+#if POWER_MODE == POWER_MODE_PERIODIC_ADV
+
+static void wakeLedTask() {
+  if (!ledQueue) return;
+
+  // Empty pattern is a harmless queue event that wakes the LED task.
+  const LedPattern wake = {nullptr, 0};
+  xQueueOverwrite(ledQueue, &wake);
+}
+
+static void startAdvertisingWindow() {
+  if (connHandle != BLE_CONN_HANDLE_INVALID) return;
+
+  advSleepTimer.stop();
+  Bluefruit.Advertising.stop();
+
+  advertisingWindowActive = true;
+  Bluefruit.Advertising.start(0);
+  advWindowTimer.reset();
+
+  wakeLedTask();
+}
+
+static void advertisingWindowCb(TimerHandle_t) {
+  if (connHandle != BLE_CONN_HANDLE_INVALID) return;
+
+  Bluefruit.Advertising.stop();
+  advertisingWindowActive = false;
+
+  // Next window begins 9m45s after this 15-second window ends.
+  advSleepTimer.reset();
+  wakeLedTask();
+}
+
+static void advertisingSleepCb(TimerHandle_t) {
+  startAdvertisingWindow();
 }
 
 #endif
@@ -477,6 +580,13 @@ static void onWrite(
 static void connectCb(uint16_t handle) {
   connHandle = handle;
 
+#if POWER_MODE == POWER_MODE_PERIODIC_ADV
+  advWindowTimer.stop();
+  advSleepTimer.stop();
+  advertisingWindowActive = false;
+  wakeLedTask();
+#endif
+
   markActivity();
   wdogTimer.reset();
 
@@ -493,6 +603,11 @@ static void disconnectCb(uint16_t, uint8_t reason) {
   motorSet(0.0f);
   markActivity();
 
+#if POWER_MODE == POWER_MODE_PERIODIC_ADV
+  // A disconnect opens a fresh 15-second discovery window immediately.
+  startAdvertisingWindow();
+#endif
+
 #if DISCONNECT_BLINK
   if (reason == BLE_HCI_CONNECTION_TIMEOUT) {
     LED_PLAY(SEQ_LINK_LOST);
@@ -503,7 +618,8 @@ static void disconnectCb(uint16_t, uint8_t reason) {
   }
 #endif
 
-  // Advertising restarts automatically.
+  // In periodic mode, startAdvertisingWindow() above handles restart.
+  // In the original mode, Bluefruit restarts advertising automatically.
 }
 
 // ============================================================================
@@ -563,8 +679,11 @@ void setup() {
   wdogTimer.begin(WATCHDOG_LIMIT, wdogCb, NULL, false);
   bootBuzzTimer.begin(BOOT_BUZZ_MS, motorTimeoutCb, NULL, false);
 
-#if IDLE_OFF_MINUTES > 0
+#if (POWER_MODE == POWER_MODE_SYSTEM_OFF) && (IDLE_OFF_MINUTES > 0)
   offTimer.begin(IDLE_POLL_MS, idleCheckCb, NULL, true);
+#elif POWER_MODE == POWER_MODE_PERIODIC_ADV
+  advWindowTimer.begin(ADV_WINDOW_MS, advertisingWindowCb, NULL, false);
+  advSleepTimer.begin(ADV_SLEEP_MS, advertisingSleepCb, NULL, false);
 #endif
 
   // Initialize BLE.
@@ -611,7 +730,11 @@ void setup() {
 
   Bluefruit.Advertising.addService(svc);
   Bluefruit.Advertising.addName();
+#if POWER_MODE == POWER_MODE_PERIODIC_ADV
+  Bluefruit.Advertising.restartOnDisconnect(false);
+#else
   Bluefruit.Advertising.restartOnDisconnect(true);
+#endif
 
   Bluefruit.Advertising.setInterval(
     ADV_FAST_INTERVAL,
@@ -619,7 +742,13 @@ void setup() {
   );
 
   Bluefruit.Advertising.setFastTimeout(ADV_FAST_TIMEOUT_S);
+
+#if POWER_MODE == POWER_MODE_PERIODIC_ADV
+  // First discovery window starts immediately.
+  startAdvertisingWindow();
+#else
   Bluefruit.Advertising.start(0);
+#endif
 
   // Boot indication and short motor buzz.
   playBoot(batColor);
@@ -629,7 +758,7 @@ void setup() {
 
   markActivity();
 
-#if IDLE_OFF_MINUTES > 0
+#if (POWER_MODE == POWER_MODE_SYSTEM_OFF) && (IDLE_OFF_MINUTES > 0)
   offTimer.reset();
 #endif
 
