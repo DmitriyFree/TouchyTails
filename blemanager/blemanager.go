@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,41 +18,92 @@ var adapter = bluetooth.DefaultAdapter
 const (
 	serviceUUIDStr        = "0000ab00-0000-1000-8000-00805f9b34fb"
 	characteristicUUIDStr = "0000ab01-0000-1000-8000-00805f9b34fb"
+	configUUIDStr         = "0000ab02-0000-1000-8000-00805f9b34fb"
 
 	pingInterval   = 2 * time.Second
 	pingTimeout    = 3 * time.Second
-	minWriteGap    = 20 * time.Millisecond // ~50 writes/s max
+	minWriteGap    = 20 * time.Millisecond // ~50 motor writes/s max
 	connectTimeout = 20 * time.Second
+	commandTimeout = 3 * time.Second
 )
+
+// Capability flags reported by firmware in the final field of its "I" message.
+const (
+	CapabilityBattery uint8 = 1 << iota
+	CapabilityPersistentConfig
+	CapabilityRuntimeMotorScale
+)
+
+// DeviceInfo is the latest information reported by a TouchyTails device.
+//
+// BatteryPercent is 255 when the device cannot provide a valid estimate.
+// BatteryMillivolts is the measured cell voltage, not a percentage-derived value.
+type DeviceInfo struct {
+	ProtocolVersion   int
+	BatteryPercent    uint8
+	BatteryMillivolts uint16
+	MotorScalePercent uint8
+	Capabilities      uint8
+	UpdatedAt         time.Time
+}
+
+func (i DeviceInfo) HasBattery() bool {
+	return i.Capabilities&CapabilityBattery != 0
+}
+
+func (i DeviceInfo) HasPersistentConfig() bool {
+	return i.Capabilities&CapabilityPersistentConfig != 0
+}
+
+func (i DeviceInfo) HasRuntimeMotorScale() bool {
+	return i.Capabilities&CapabilityRuntimeMotorScale != 0
+}
+
+func (i DeviceInfo) BatteryKnown() bool {
+	return i.BatteryPercent <= 100 && i.BatteryMillivolts > 0
+}
 
 // BLEManager owns one device connection.
 //
 // Haptic values are coalesced: Send only stores the latest value and a single
-// writer goroutine pushes it with write-without-response, so a burst of OSC
-// messages can never queue up and stall the link. Liveness is checked with a
-// "ping" written with response every pingInterval.
+// writer goroutine pushes it with write-without-response. Management commands
+// and pings use write-with-response and are sent by that same goroutine, so
+// GATT operations never overlap.
+//
+// AB02 is optional. Devices running older firmware expose only AB01 and retain
+// the original behavior.
 type BLEManager struct {
-	mu        sync.Mutex
-	device    bluetooth.Device
-	char      bluetooth.DeviceCharacteristic
-	connected bool // an OS-level GATT session exists and must be closed
-	ready     bool
+	mu         sync.Mutex
+	device     bluetooth.Device
+	char       bluetooth.DeviceCharacteristic
+	configChar bluetooth.DeviceCharacteristic
+
+	connected       bool // an OS-level GATT session exists and must be closed
+	ready           bool
+	managementReady bool
 
 	pending    string
 	hasPending bool
 	kick       chan struct{}
+	commands   chan string
 	stop       chan struct{}
 	stopOnce   sync.Once
+
+	info           DeviceInfo
+	infoValid      bool
+	infoHandler    func(DeviceInfo)
+	messageHandler func(string)
 }
 
-// New creates a new BLEManager and enables the adapter
+// New creates a new BLEManager and enables the adapter.
 func New() *BLEManager {
 	if err := adapter.Enable(); err != nil {
 		fmt.Println("BLE:", err)
 	}
 	return &BLEManager{
-		kick: make(chan struct{}, 1),
-		stop: make(chan struct{}),
+		kick:     make(chan struct{}, 1),
+		commands: make(chan string, 8),
+		stop:     make(chan struct{}),
 	}
 }
 
@@ -87,13 +140,12 @@ func (b *BLEManager) ScanDevice(
 }
 
 // ErrStackTimeout means a WinRT Bluetooth call never returned. The app cannot
-// fix that itself: Windows' Bluetooth stack has to be reset (bt-reset.ps1 or
-// toggling Bluetooth off/on), which is what a PC reboot was doing.
+// fix that itself: Windows' Bluetooth stack has to be reset.
 var ErrStackTimeout = errors.New("Windows Bluetooth did not respond")
 
 // ConnectDevice connects with an overall timeout. WinRT async calls used by
 // tinygo have no timeout of their own, so a wedged stack would otherwise hang
-// this goroutine forever and the device would sit in "Connecting".
+// this goroutine forever.
 func (b *BLEManager) ConnectDevice(addr string) error {
 	done := make(chan error, 1)
 	go func() { done <- b.connect(addr) }()
@@ -111,8 +163,9 @@ func (b *BLEManager) ConnectDevice(addr string) error {
 	}
 }
 
-// connect does the actual work. On any failure the GATT session is closed,
-// otherwise Windows keeps it alive (MaintainConnection) and later reconnects fail.
+// connect does the actual work. AB01 is mandatory; AB02 is discovered
+// opportunistically and must never make an otherwise valid legacy connection
+// fail.
 func (b *BLEManager) connect(addr string) (err error) {
 	fmt.Println("Connecting to device at", addr)
 
@@ -151,30 +204,60 @@ func (b *BLEManager) connect(addr string) (err error) {
 	}
 
 	var targetChar *bluetooth.DeviceCharacteristic
+	var configChar *bluetooth.DeviceCharacteristic
+
 	for i := range chars {
-		if chars[i].UUID().String() == characteristicUUIDStr {
+		switch chars[i].UUID().String() {
+		case characteristicUUIDStr:
 			targetChar = &chars[i]
-			break
+		case configUUIDStr:
+			configChar = &chars[i]
 		}
 	}
+
 	if targetChar == nil {
-		return fmt.Errorf("characteristic not found")
+		return fmt.Errorf("motor characteristic AB01 not found")
 	}
 
+	// Install the connection state before subscribing: some BLE backends may
+	// deliver a notification very soon after CCCD configuration.
 	b.mu.Lock()
 	b.device = device
 	b.char = *targetChar
 	b.connected = true
 	b.ready = true
+	b.managementReady = false
+	b.info = DeviceInfo{}
+	b.infoValid = false
 	b.mu.Unlock()
+
+	if configChar != nil {
+		if notifyErr := configChar.EnableNotifications(b.handleConfigNotification); notifyErr != nil {
+			log.Println("BLE AB02 notifications unavailable; using legacy mode:", notifyErr)
+		} else {
+			b.mu.Lock()
+			b.configChar = *configChar
+			b.managementReady = true
+			b.mu.Unlock()
+		}
+	}
 
 	go b.writer()
 
-	fmt.Println("Connected and ready to send data to", addr)
+	if b.ManagementAvailable() {
+		// Ask for the first battery/configuration snapshot after subscribing.
+		if err := b.RequestInfo(); err != nil {
+			log.Println("BLE: could not queue initial AB02 info request:", err)
+		}
+		fmt.Println("Connected with AB02 management support:", addr)
+	} else {
+		fmt.Println("Connected in legacy AB01 mode:", addr)
+	}
+
 	return nil
 }
 
-// Send queues the latest value; it never blocks.
+// Send queues the latest motor value; it never blocks.
 func (b *BLEManager) Send(data string) {
 	b.mu.Lock()
 	if !b.ready {
@@ -192,6 +275,151 @@ func (b *BLEManager) Send(data string) {
 	}
 }
 
+// RequestInfo asks an AB02-capable device for a fresh battery/configuration
+// snapshot. It returns an error if the device is old, disconnected, or the
+// management command queue is full.
+func (b *BLEManager) RequestInfo() error {
+	return b.queueManagementCommand("Q")
+}
+
+// SetMotorScale asks the device to persist a new motor strength, 0..100%.
+// Completion is asynchronous; listen with SetMessageHandler and SetInfoHandler.
+func (b *BLEManager) SetMotorScale(percent int) error {
+	if percent < 0 || percent > 100 {
+		return fmt.Errorf("motor scale must be between 0 and 100")
+	}
+	return b.queueManagementCommand(fmt.Sprintf("S,%d", percent))
+}
+
+func (b *BLEManager) queueManagementCommand(command string) error {
+	b.mu.Lock()
+	available := b.ready && b.managementReady
+	b.mu.Unlock()
+
+	if !available {
+		return errors.New("device does not support AB02 management or is not ready")
+	}
+
+	select {
+	case <-b.stop:
+		return errors.New("BLE connection is closed")
+	default:
+	}
+
+	select {
+	case b.commands <- command:
+		return nil
+	default:
+		return errors.New("BLE management command queue is full")
+	}
+}
+
+// ManagementAvailable reports whether AB02 was discovered and notifications
+// were successfully enabled for this connection.
+func (b *BLEManager) ManagementAvailable() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.ready && b.managementReady
+}
+
+// Info returns the most recently received device information, if available.
+func (b *BLEManager) Info() (DeviceInfo, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.info, b.infoValid
+}
+
+// SetInfoHandler registers a callback for parsed "I,..." information messages.
+// If information was already received, the callback is immediately called
+// with the cached snapshot.
+func (b *BLEManager) SetInfoHandler(handler func(DeviceInfo)) {
+	b.mu.Lock()
+	b.infoHandler = handler
+	info, valid := b.info, b.infoValid
+	b.mu.Unlock()
+
+	if handler != nil && valid {
+		handler(info)
+	}
+}
+
+// SetMessageHandler registers a callback for AB02 acknowledgements and errors,
+// such as "A,S,OK", "A,S,ERR", and "A,S,NOFS".
+func (b *BLEManager) SetMessageHandler(handler func(string)) {
+	b.mu.Lock()
+	b.messageHandler = handler
+	b.mu.Unlock()
+}
+
+func (b *BLEManager) handleConfigNotification(buf []byte) {
+	message := strings.TrimSpace(strings.TrimRight(string(append([]byte(nil), buf...)), "\x00\r\n"))
+	if message == "" {
+		return
+	}
+
+	if info, ok := parseDeviceInfo(message); ok {
+		b.mu.Lock()
+		b.info = info
+		b.infoValid = true
+		handler := b.infoHandler
+		b.mu.Unlock()
+
+		if handler != nil {
+			handler(info)
+		}
+		return
+	}
+
+	b.mu.Lock()
+	handler := b.messageHandler
+	b.mu.Unlock()
+
+	if handler != nil {
+		handler(message)
+	} else {
+		log.Println("BLE AB02:", message)
+	}
+}
+
+// parseDeviceInfo parses the firmware message:
+// I,<protocol-version>,<battery-percent>,<battery-millivolts>,<motor-scale-percent>,<capability-hex>
+func parseDeviceInfo(message string) (DeviceInfo, bool) {
+	parts := strings.Split(message, ",")
+	if len(parts) != 6 || parts[0] != "I" {
+		return DeviceInfo{}, false
+	}
+
+	version, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return DeviceInfo{}, false
+	}
+	batteryPercent, err := strconv.Atoi(parts[2])
+	if err != nil || batteryPercent < 0 || batteryPercent > 255 {
+		return DeviceInfo{}, false
+	}
+	millivolts, err := strconv.Atoi(parts[3])
+	if err != nil || millivolts < 0 || millivolts > 65535 {
+		return DeviceInfo{}, false
+	}
+	scale, err := strconv.Atoi(parts[4])
+	if err != nil || scale < 0 || scale > 100 {
+		return DeviceInfo{}, false
+	}
+	capabilities, err := strconv.ParseUint(parts[5], 16, 8)
+	if err != nil {
+		return DeviceInfo{}, false
+	}
+
+	return DeviceInfo{
+		ProtocolVersion:   version,
+		BatteryPercent:    uint8(batteryPercent),
+		BatteryMillivolts: uint16(millivolts),
+		MotorScalePercent: uint8(scale),
+		Capabilities:      uint8(capabilities),
+		UpdatedAt:         time.Now(),
+	}, true
+}
+
 func (b *BLEManager) writer() {
 	ticker := time.NewTicker(pingInterval)
 	defer ticker.Stop()
@@ -206,40 +434,49 @@ func (b *BLEManager) writer() {
 			if gap := time.Since(lastWrite); gap < minWriteGap {
 				time.Sleep(minWriteGap - gap)
 			}
+
 			b.mu.Lock()
 			data, ok, char := b.pending, b.hasPending, b.char
 			b.hasPending = false
 			b.mu.Unlock()
+
 			if !ok {
 				continue
 			}
+
 			if _, err := char.WriteWithoutResponse([]byte(data)); err != nil {
-				b.fail("write: " + err.Error())
+				b.fail("motor write: " + err.Error())
+				return
+			}
+			lastWrite = time.Now()
+
+		case command := <-b.commands:
+			b.mu.Lock()
+			char, ready := b.configChar, b.ready && b.managementReady
+			b.mu.Unlock()
+
+			if !ready {
+				continue
+			}
+
+			if err := writeWithTimeout(char, []byte(command), commandTimeout, b.stop); err != nil {
+				b.fail("AB02 write: " + err.Error())
 				return
 			}
 			lastWrite = time.Now()
 
 		case <-ticker.C:
-			// Write with response: the only reliable way to notice a dead link,
-			// Windows does not report remote disconnects to the app.
+			// Write with response: the only reliable way to notice a dead link.
 			b.mu.Lock()
 			char := b.char
+			ready := b.ready
 			b.mu.Unlock()
-			done := make(chan error, 1)
-			go func() {
-				_, err := char.Write([]byte("ping"))
-				done <- err
-			}()
-			select {
-			case err := <-done:
-				if err != nil {
-					b.fail("ping: " + err.Error())
-					return
-				}
-			case <-time.After(pingTimeout):
-				b.fail("ping timeout")
+			if !ready {
 				return
-			case <-b.stop:
+			}
+
+			if err := writeWithTimeout(char, []byte("ping"), pingTimeout, b.stop); err != nil {
+				b.fail("ping: " + err.Error())
 				return
 			}
 			lastWrite = time.Now()
@@ -247,10 +484,41 @@ func (b *BLEManager) writer() {
 	}
 }
 
+// writeWithTimeout isolates GATT writes because some Windows WinRT operations
+// can stall indefinitely. A timed-out call cannot be cancelled by TinyGo BLE;
+// the result channel is buffered so its goroutine can finish later safely.
+func writeWithTimeout(
+	char bluetooth.DeviceCharacteristic,
+	data []byte,
+	timeout time.Duration,
+	stop <-chan struct{},
+) error {
+	done := make(chan error, 1)
+	payload := append([]byte(nil), data...)
+
+	go func() {
+		_, err := char.Write(payload)
+		done <- err
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("write timeout after %s", timeout)
+	case <-stop:
+		return errors.New("connection closed")
+	}
+}
+
 func (b *BLEManager) fail(reason string) {
 	log.Println("BLE link lost:", reason)
 	b.mu.Lock()
 	b.ready = false
+	b.managementReady = false
 	b.mu.Unlock()
 }
 
@@ -264,14 +532,21 @@ func (b *BLEManager) Disconnect() {
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
 	if b.connected {
+		// Disable notifications before dropping the GATT session.
+		if b.managementReady {
+			_ = b.configChar.EnableNotifications(nil)
+		}
 		if err := b.device.Disconnect(); err != nil {
 			log.Println("BLE disconnect:", err)
 		}
 		b.device = bluetooth.Device{}
 		b.connected = false
 	}
+
 	b.ready = false
+	b.managementReady = false
 	b.hasPending = false
 }
 

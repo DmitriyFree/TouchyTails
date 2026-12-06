@@ -9,6 +9,11 @@
 #include <nrf_gpio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <Adafruit_LittleFS.h>
+#include <InternalFileSystem.h>
+
+using namespace Adafruit_LittleFS_Namespace;
 
 // ============================================================================
 // CONFIGURATION
@@ -18,6 +23,7 @@
 #define DEVICE_NAME             "TouchyTails"
 #define SERVICE_UUID16          0xAB00
 #define CHAR_UUID16             0xAB01
+#define CONFIG_CHAR_UUID16       0xAB02
 
 #define TX_POWER_DBM            0
 
@@ -34,7 +40,7 @@
 #define MOTOR_PIN               3
 #define DURATION_LIMIT          500     // Stop motor if no new value arrives
 #define WATCHDOG_LIMIT          6000    // Disconnect if host is silent for 6 seconds
-#define MOTOR_SCALE             0.5f    // Host value 1.0 = 50% duty
+#define DEFAULT_MOTOR_SCALE    0.50f   // Used when no valid saved setting exists
 #define BOOT_BUZZ_MS            500
 #define BOOT_BUZZ_DUTY          1.0f
 
@@ -95,7 +101,8 @@
 // ============================================================================
 
 BLEService svc(SERVICE_UUID16);
-BLECharacteristic chr(CHAR_UUID16);
+BLECharacteristic chr(CHAR_UUID16);       // Legacy motor/control characteristic (AB01)
+BLECharacteristic configChr(CONFIG_CHAR_UUID16); // Optional management characteristic (AB02)
 
 // ============================================================================
 // STATE
@@ -119,6 +126,10 @@ static volatile uint32_t lastActivity = 0;
 static uint32_t motorGpio = 0;
 static bool pwmRunning = false;
 static uint8_t pwmDuty = 0;
+
+// Runtime motor strength, loaded from internal flash at boot.
+static float motorScale = DEFAULT_MOTOR_SCALE;
+static bool configFSReady = false;
 
 static inline void markActivity() {
   lastActivity = millis();
@@ -252,7 +263,7 @@ static void pwmSet(uint8_t duty) {
 }
 
 static void motorSet(float value) {
-  const float scaled = value * MOTOR_SCALE * 255.0f + 0.5f;
+  const float scaled = value * motorScale * 255.0f + 0.5f;
   const int duty = scaled > 255.0f ? 255 : (int)scaled;
 
   xSemaphoreTake(motorMx, portMAX_DELAY);
@@ -326,6 +337,229 @@ static uint8_t batteryColor() {
   return C_RED;
 }
 
+
+// ============================================================================
+// PERSISTENT CONFIGURATION
+// ============================================================================
+
+#define CONFIG_FILE_PATH "/touchytails.cfg"
+#define CONFIG_VERSION   1
+
+static bool loadConfiguration() {
+  if (!configFSReady || !InternalFS.exists(CONFIG_FILE_PATH)) {
+    motorScale = DEFAULT_MOTOR_SCALE;
+    return false;
+  }
+
+  File file(InternalFS);
+  if (!file.open(CONFIG_FILE_PATH, FILE_O_READ)) {
+    motorScale = DEFAULT_MOTOR_SCALE;
+    return false;
+  }
+
+  char buffer[24] = {0};
+  const int count = file.read(buffer, sizeof(buffer) - 1);
+  file.close();
+
+  if (count <= 0) {
+    motorScale = DEFAULT_MOTOR_SCALE;
+    return false;
+  }
+
+  buffer[count] = '\0';
+
+  // Versioned, human-readable record: "1,50"
+  if (buffer[0] != ('0' + CONFIG_VERSION) || buffer[1] != ',') {
+    motorScale = DEFAULT_MOTOR_SCALE;
+    return false;
+  }
+
+  char* end = nullptr;
+  const long percent = strtol(buffer + 2, &end, 10);
+
+  if (end == buffer + 2 || (*end != '\0' && *end != '\n' && *end != '\r') ||
+      percent < 0 || percent > 100) {
+    motorScale = DEFAULT_MOTOR_SCALE;
+    return false;
+  }
+
+  motorScale = (float)percent / 100.0f;
+  return true;
+}
+
+static bool saveConfiguration(float scale) {
+  if (!configFSReady) return false;
+
+  const int percent = (int)(scale * 100.0f + 0.5f);
+  char buffer[16];
+  const int len = snprintf(
+    buffer,
+    sizeof(buffer),
+    "%d,%d",
+    CONFIG_VERSION,
+    percent
+  );
+
+  if (len <= 0 || len >= (int)sizeof(buffer)) return false;
+
+  // LittleFS FILE_O_WRITE appends to an existing file, so replace it first.
+  if (InternalFS.exists(CONFIG_FILE_PATH)) {
+    if (!InternalFS.remove(CONFIG_FILE_PATH)) return false;
+  }
+
+  File file(InternalFS);
+  if (!file.open(CONFIG_FILE_PATH, FILE_O_WRITE)) return false;
+
+  const size_t written = file.write(
+    (const uint8_t*)buffer,
+    (size_t)len
+  );
+
+  file.close();
+  return written == (size_t)len;
+}
+
+// ============================================================================
+// AB02 MANAGEMENT PROTOCOL
+// ============================================================================
+
+// Capability bits reported in the final field of the information message.
+static const uint8_t CAP_BATTERY = 0x01;
+static const uint8_t CAP_PERSISTENT_CONFIG = 0x02;
+static const uint8_t CAP_RUNTIME_MOTOR_SCALE = 0x04;
+
+// Approximate resting-voltage lookup for a typical single-cell LiPo.
+// Battery percentage is an estimate; voltage is also reported so the host
+// can display the measured value independently.
+static uint8_t batteryPercentFromVoltage(float voltage) {
+  if (voltage < 0.0f) return 255;
+
+  static const float volts[] = {
+    3.30f, 3.50f, 3.60f, 3.65f, 3.70f, 3.75f,
+    3.80f, 3.85f, 3.90f, 4.00f, 4.10f, 4.20f
+  };
+  static const uint8_t percent[] = {
+    0, 5, 10, 15, 20, 30,
+    40, 50, 60, 75, 90, 100
+  };
+
+  if (voltage <= volts[0]) return percent[0];
+  if (voltage >= volts[11]) return percent[11];
+
+  for (uint8_t i = 1; i < 12; i++) {
+    if (voltage <= volts[i]) {
+      const float fraction =
+        (voltage - volts[i - 1]) / (volts[i] - volts[i - 1]);
+
+      const float value =
+        percent[i - 1] +
+        fraction * (percent[i] - percent[i - 1]);
+
+      return (uint8_t)(value + 0.5f);
+    }
+  }
+
+  return 100;
+}
+
+static void sendConfigReply(const char* message) {
+  configChr.write(message);
+  configChr.notify(message);
+}
+
+static void sendDeviceInfo() {
+  const float voltage = readBatteryVoltage();
+  const uint16_t millivolts =
+    voltage >= 0.0f ? (uint16_t)(voltage * 1000.0f + 0.5f) : 0;
+
+  const uint8_t percent = batteryPercentFromVoltage(voltage);
+  const uint8_t scalePercent =
+    (uint8_t)(motorScale * 100.0f + 0.5f);
+
+  const uint8_t capabilities =
+    CAP_BATTERY |
+    CAP_PERSISTENT_CONFIG |
+    CAP_RUNTIME_MOTOR_SCALE;
+
+  char message[21];
+  const int len = snprintf(
+    message,
+    sizeof(message),
+    "I,1,%u,%u,%u,%02X",
+    percent,
+    millivolts,
+    scalePercent,
+    capabilities
+  );
+
+  if (len > 0 && len <= 20) {
+    configChr.write(message, (uint16_t)len);
+    configChr.notify(message, (uint16_t)len);
+  }
+}
+
+static void onConfigWrite(
+  uint16_t,
+  BLECharacteristic*,
+  uint8_t* data,
+  uint16_t len
+) {
+  if (len == 0 || len > 20) return;
+
+  char buffer[21];
+  memcpy(buffer, data, len);
+  buffer[len] = '\0';
+
+  markActivity();
+
+  // Q = request fresh battery/configuration information.
+  if (strcmp(buffer, "Q") == 0) {
+    sendDeviceInfo();
+    return;
+  }
+
+  // S,<percent> = set motor strength, 0..100%.
+  if (buffer[0] == 'S' && buffer[1] == ',') {
+    char* end = nullptr;
+    const long percent = strtol(buffer + 2, &end, 10);
+
+    if (end == buffer + 2 || *end != '\0' ||
+        percent < 0 || percent > 100) {
+      sendConfigReply("A,S,ERR");
+      return;
+    }
+
+    if (!configFSReady) {
+      sendConfigReply("A,S,NOFS");
+      return;
+    }
+
+    const float oldScale = motorScale;
+    const float newScale = (float)percent / 100.0f;
+
+    // Avoid unnecessary flash erases/writes.
+    if (percent == (long)(oldScale * 100.0f + 0.5f)) {
+      sendConfigReply("A,S,OK");
+      sendDeviceInfo();
+      return;
+    }
+
+    motorScale = newScale;
+
+    if (!saveConfiguration(motorScale)) {
+      motorScale = oldScale;
+      sendConfigReply("A,S,ERR");
+      return;
+    }
+
+    sendConfigReply("A,S,OK");
+    sendDeviceInfo();
+    return;
+  }
+
+  sendConfigReply("A,ERR");
+}
+
 // ============================================================================
 // LED TASK AND PATTERN QUEUE
 // ============================================================================
@@ -383,23 +617,25 @@ static void ledTask(void*) {
       continue;
     }
 
-    // Play the current pattern. New patterns interrupt it; wake-only events are ignored.
+    // Play the current pattern. New requests interrupt it at step boundaries.
     bool interrupted = false;
-    for (uint8_t i = 0; i < active.len && !interrupted; i++) {
+
+    for (uint8_t i = 0; i < active.len; i++) {
       setLed(active.seq[i].color);
-      const TickType_t end = xTaskGetTickCount() + pdMS_TO_TICKS(active.seq[i].ms);
-      for (;;) {
-        const int32_t remaining = (int32_t)(end - xTaskGetTickCount());
-        if (remaining <= 0) break;
-        LedPattern pending;
-        if (xQueueReceive(ledQueue, &pending, (TickType_t)remaining) == pdTRUE &&
-            pending.seq != nullptr) {
-          active = pending;
-          interrupted = true;
-          break;
-        }
+
+      LedPattern pending;
+
+      if (xQueueReceive(
+            ledQueue,
+            &pending,
+            pdMS_TO_TICKS(active.seq[i].ms)
+          ) == pdTRUE) {
+        active = pending;
+        interrupted = true;
+        break;
       }
     }
+
     if (!interrupted) {
       setLed(C_OFF);
       active = {nullptr, 0};
@@ -654,6 +890,14 @@ void setup() {
 
   motorMx = xSemaphoreCreateMutex();
 
+  // Mount internal LittleFS and load the persistent motor strength.
+  configFSReady = InternalFS.begin();
+  if (configFSReady) {
+    loadConfiguration();
+  } else {
+    motorScale = DEFAULT_MOTOR_SCALE;
+  }
+
   // Measure battery before the boot buzz loads the cell.
   nrf_gpio_cfg_output(BAT_ENABLE_GPIO);
   nrf_gpio_pin_clear(BAT_ENABLE_GPIO);
@@ -720,6 +964,28 @@ void setup() {
   chr.setMaxLen(20);
   chr.setWriteCallback(onWrite);
   chr.begin();
+
+  // Optional management channel. Older hosts ignore it; newer hosts discover
+  // it opportunistically. Keep notifications <=20 bytes for the default MTU.
+  configChr.setProperties(
+    CHR_PROPS_READ |
+    CHR_PROPS_WRITE |
+    CHR_PROPS_NOTIFY
+  );
+  configChr.setPermission(SECMODE_OPEN, SECMODE_OPEN);
+  configChr.setMaxLen(20);
+  configChr.setWriteCallback(onConfigWrite);
+  configChr.begin();
+  char initialInfo[21];
+  const uint8_t initialScale =
+    (uint8_t)(motorScale * 100.0f + 0.5f);
+  snprintf(
+    initialInfo,
+    sizeof(initialInfo),
+    "I,1,255,0,%u,07",
+    initialScale
+  );
+  configChr.write(initialInfo);
 
   // Advertising.
   Bluefruit.Advertising.addFlags(
