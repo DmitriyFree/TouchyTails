@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"touchytails/devicestore"
@@ -51,7 +52,10 @@ func getStatusColor(status string) color.NRGBA {
 // Console
 // ─────────────────────────────────────────────────────────────
 
+// Console is appended to from BLE/OSC goroutines and read by the UI,
+// so access goes through a mutex.
 type Console struct {
+	mu    sync.Mutex
 	lines []string // newest first
 	limit int
 	List  widget.List
@@ -66,10 +70,19 @@ func newConsole(limit int) *Console {
 
 func (c *Console) append(line string) {
 	line = fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), line)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.lines = append([]string{line}, c.lines...)
 	if len(c.lines) > c.limit {
 		c.lines = c.lines[:c.limit]
 	}
+}
+
+// snapshot returns a copy that is safe to use for a whole frame.
+func (c *Console) snapshot() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.lines...)
 }
 
 // ─────────────────────────────────────────────────────────────
