@@ -3,6 +3,7 @@ package main
 import (
 	_ "embed"
 	"fmt"
+	"image"
 	"image/color"
 	"log"
 	"os"
@@ -13,38 +14,61 @@ import (
 	"touchytails/oscmanager"
 
 	"gioui.org/app"
+	"gioui.org/io/system"
 	"gioui.org/layout"
 	"gioui.org/op"
+	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 )
 
+const (
+	winW     = 380 // dp
+	winH     = 240
+	consoleH = 110
+)
+
 var oscChan = make(chan oscmanager.OSCMessage, 1)
 
 type GUIState struct {
-	window      *app.Window
-	console     *Console
-	deviceUIs   []*DeviceUI // touched only from the UI goroutine
-	devList     widget.List
-	discoverBtn widget.Clickable
-	store       *devicestore.DeviceStore
+	window    *app.Window
+	console   *Console
+	deviceUIs []*DeviceUI // UI goroutine only
+	devList   widget.List
+	store     *devicestore.DeviceStore
 
-	// Set from any goroutine; the frame loop rebuilds deviceUIs when true.
-	needSync atomic.Bool
+	scanBtn, logBtn, hideBtn widget.Clickable
+	showConsole              bool // UI goroutine only
+
+	needSync atomic.Bool    // set from any goroutine, handled in the frame loop
+	scanning atomic.Bool    // a BLE scan is in progress
+	visible  atomic.Bool    // window currently shown (false = in tray)
+	hwnd     atomic.Uintptr // Windows only, see platform_windows.go
 }
 
-// requestSync is the goroutine-safe way to ask the UI to rebuild its device list.
 func (gui *GUIState) requestSync() {
 	gui.needSync.Store(true)
 	gui.window.Invalidate()
 }
 
+func (gui *GUIState) toggleWindow() {
+	if gui.visible.Load() {
+		gui.hideWindow()
+	} else {
+		gui.showWindow()
+	}
+}
+
 func main() {
 	go func() {
 		window := new(app.Window)
-		window.Option(app.Title("Touchy Tails"))
+		window.Option(
+			app.Title("Touchy Tails"),
+			app.Size(unit.Dp(winW), unit.Dp(winH)),
+			app.Decorated(false), // we draw our own slim title bar
+		)
 
 		gui := &GUIState{
 			window:  window,
@@ -52,6 +76,7 @@ func main() {
 			store:   devicestore.New("devices.json"),
 		}
 		gui.devList.Axis = layout.Vertical
+		gui.visible.Store(true)
 
 		if err := run(window, gui); err != nil {
 			log.Fatal(err)
@@ -63,21 +88,27 @@ func main() {
 
 func run(w *app.Window, gui *GUIState) error {
 	th := material.NewTheme()
+	th.TextSize = unit.Sp(11)
 
 	gui.console.append("Running initial scan")
 
+	gui.startTray()
 	go gui.bleScan()
 	go gui.loadDevices()
 	go startRuntimeManagers(gui)
 
 	var ops op.Ops
 	for {
-		switch e := w.Event().(type) {
+		ev := w.Event()
+		if gui.platformEvent(ev) {
+			continue
+		}
+		switch e := ev.(type) {
 		case app.DestroyEvent:
 			return e.Err
 		case app.FrameEvent:
 			gtx := app.NewContext(&ops, e)
-			paint.Fill(gtx.Ops, color.NRGBA{R: 20, G: 20, B: 20, A: 255})
+			paint.Fill(gtx.Ops, color.NRGBA{R: 20, G: 20, B: 22, A: 255})
 
 			if gui.needSync.Swap(false) {
 				gui.syncDevices()
@@ -90,45 +121,89 @@ func run(w *app.Window, gui *GUIState) error {
 
 // ------------------- Layout -------------------
 //
-//   [ device cards (scrolls) ........................ ]
-//   [ Discover Devices ]
-//   [ console ........................................ ]
+//   Touchy Tails  3/5 online      [Scan] [Log] [×]   <- drag here
+//   ● [x] Name   Event   Bat  >  [Beep] [×]
+//   ...                                                (scrolls)
+//   console (only when toggled)
 
 func drawUI(gtx layout.Context, th *material.Theme, gui *GUIState) layout.Dimensions {
-	if gui.discoverBtn.Clicked(gtx) {
-		gui.console.append("Discovery triggered")
-		go gui.bleScan()
+	if gui.scanBtn.Clicked(gtx) {
+		if gui.scanning.Load() {
+			gui.console.append("Scan already running")
+		} else {
+			gui.console.append("Discovery triggered")
+			go gui.bleScan()
+		}
+	}
+	if gui.logBtn.Clicked(gtx) {
+		gui.showConsole = !gui.showConsole
+		h := winH
+		if gui.showConsole {
+			h += consoleH
+		}
+		gui.window.Option(app.Size(unit.Dp(winW), unit.Dp(h)))
+	}
+	if gui.hideBtn.Clicked(gtx) {
+		gui.hideWindow()
 	}
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			return gui.layoutDevices(gtx, th)
-		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return gui.layoutTitleBar(gtx, th) }),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return gui.layoutDevices(gtx, th) }),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.UniformInset(unit.Dp(8)).Layout(gtx,
-				material.Button(th, &gui.discoverBtn, "Discover Devices").Layout)
-		}),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			if !gui.showConsole {
+				return layout.Dimensions{}
+			}
 			return layoutConsole(gtx, th, gui.console)
 		}),
 	)
 }
 
+func (gui *GUIState) layoutTitleBar(gtx layout.Context, th *material.Theme) layout.Dimensions {
+	online, total := gui.counts()
+	scanText := "Scan"
+	if gui.scanning.Load() {
+		scanText = "Scanning"
+	}
+
+	return layout.Background{}.Layout(gtx,
+		func(gtx layout.Context) layout.Dimensions { return rounded(gtx, colBar, 0) },
+		func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: 3, Bottom: 3, Left: 8, Right: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					// Title doubles as the window drag handle.
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						d := label(th, fmt.Sprintf("Touchy Tails  %d/%d online", online, total), 11, colText)(gtx)
+						size := image.Pt(gtx.Constraints.Max.X, d.Size.Y)
+						defer clip.Rect{Max: size}.Push(gtx.Ops).Pop()
+						system.ActionInputOp(system.ActionMove).Add(gtx.Ops)
+						return layout.Dimensions{Size: size}
+					}),
+					layout.Rigid(miniBtn(th, &gui.scanBtn, scanText, gui.scanning.Load())),
+					layout.Rigid(gap(4)),
+					layout.Rigid(miniBtn(th, &gui.logBtn, "Log", false)),
+					layout.Rigid(gap(4)),
+					layout.Rigid(miniBtn(th, &gui.hideBtn, "×", false)), // hides to tray
+				)
+			})
+		})
+}
+
 func layoutConsole(gtx layout.Context, th *material.Theme, c *Console) layout.Dimensions {
-	h := gtx.Dp(200)
-	gtx.Constraints.Min.Y = h
-	gtx.Constraints.Max.Y = h
+	h := gtx.Dp(consoleH)
+	gtx.Constraints.Min.Y, gtx.Constraints.Max.Y = h, h
 
 	lines := c.snapshot()
-	return layout.UniformInset(unit.Dp(8)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return material.List(th, &c.List).Layout(gtx, len(lines),
-			func(gtx layout.Context, i int) layout.Dimensions {
-				lbl := material.Body2(th, lines[i])
-				lbl.Color = color.NRGBA{200, 200, 200, 255}
-				lbl.TextSize = unit.Sp(12)
-				return lbl.Layout(gtx)
+	return layout.Background{}.Layout(gtx,
+		func(gtx layout.Context) layout.Dimensions { return rounded(gtx, colBar, 0) },
+		func(gtx layout.Context) layout.Dimensions {
+			return layout.UniformInset(4).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return material.List(th, &c.List).Layout(gtx, len(lines),
+					func(gtx layout.Context, i int) layout.Dimensions {
+						return label(th, lines[i], 10, color.NRGBA{190, 190, 190, 255})(gtx)
+					})
 			})
-	})
+		})
 }
 
 // ------------------- Load Devices -------------------
@@ -144,6 +219,15 @@ func (gui *GUIState) loadDevices() {
 // ------------------- BLE Discovery -------------------
 
 func (gui *GUIState) bleScan() {
+	if !gui.scanning.CompareAndSwap(false, true) {
+		return
+	}
+	gui.window.Invalidate()
+	defer func() {
+		gui.scanning.Store(false)
+		gui.window.Invalidate()
+	}()
+
 	ble := blemanager.New()
 	ble.ScanDevice("TouchyTails", 5*time.Second,
 		func(msg string) {
@@ -151,9 +235,8 @@ func (gui *GUIState) bleScan() {
 			gui.window.Invalidate()
 		},
 		func(addr string) {
-			// The scan reports every advertisement, so check first.
 			if gui.store.Find(addr) != nil {
-				return
+				return // scan reports every advertisement
 			}
 			gui.console.append("Found " + addr)
 			gui.store.Add(&devicestore.Device{
@@ -163,8 +246,8 @@ func (gui *GUIState) bleScan() {
 				Status:  "Pending",
 			})
 			_ = gui.store.Save()
-			// Rebuild from the in-memory store, never reload from disk here:
-			// that replaced Device objects and wiped Online/BLEPtr.
+			// Rebuild from the in-memory store; reloading from disk would
+			// replace Device objects and wipe Online/BLEPtr.
 			gui.requestSync()
 		},
 	)
@@ -225,8 +308,6 @@ func (p *GUIConsoleProxy) Log(msg string) {
 	p.gui.window.Invalidate()
 }
 
-// SetStatus no longer walks gui.deviceUIs (that slice belongs to the UI goroutine).
-// DeviceUI reads device.Status directly, so setting it on the device is enough.
 func (p *GUIConsoleProxy) SetStatus(dev *devicestore.Device, status string) {
 	dev.Status = status
 	p.gui.console.append(fmt.Sprintf("%s → %s", dev.Name, status))
