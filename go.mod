@@ -9,12 +9,13 @@ require (
 )
 
 require (
-	fyne.io/systray v1.11.0 // indirect
+	fyne.io/systray v1.12.2 // indirect
 	gioui.org v0.9.1-0.20251017124726-be8d9df84894 // indirect
 	gioui.org/cmd v0.9.0 // indirect
 	gioui.org/shader v1.0.8 // indirect
 	github.com/BurntSushi/toml v1.4.0 // indirect
 	github.com/akavel/rsrc v0.10.2 // indirect
+	github.com/biessek/golang-ico v0.0.0-20250805151044-6d8ea19fb761 // indirect
 	github.com/davecgh/go-spew v1.1.1 // indirect
 	github.com/fredbi/uri v1.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect
