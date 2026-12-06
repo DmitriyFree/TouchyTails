@@ -57,9 +57,25 @@ func (gui *GUIState) startTray() {
 	}, func() {})
 }
 
-// trayIcon draws a teal dot at runtime so no asset file is needed.
-// Windows wants .ico, so the PNG is wrapped in a one-image ICO container.
+// trayIcon uses the embedded icon.ico. Windows takes the ICO as-is; other
+// platforms want PNG, so it is decoded and re-encoded. If anything fails it
+// falls back to a generated dot.
 func trayIcon() []byte {
+	if runtime.GOOS == "windows" && len(iconICO) > 0 {
+		return iconICO
+	}
+	if img := appIcon(); img != nil {
+		var p bytes.Buffer
+		if png.Encode(&p, img) == nil {
+			return p.Bytes()
+		}
+	}
+	return generatedIcon()
+}
+
+// generatedIcon draws a teal dot at runtime (fallback, no asset needed).
+// Windows wants .ico, so the PNG is wrapped in a one-image ICO container.
+func generatedIcon() []byte {
 	const n = 32
 	img := image.NewNRGBA(image.Rect(0, 0, n, n))
 	c := color.NRGBA{0, 190, 160, 255}

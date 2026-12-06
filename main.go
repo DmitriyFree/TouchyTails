@@ -171,6 +171,14 @@ func (gui *GUIState) layoutTitleBar(gtx layout.Context, th *material.Theme) layo
 		func(gtx layout.Context) layout.Dimensions {
 			return layout.Inset{Top: 3, Bottom: 3, Left: 8, Right: 4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if iconOp() == nil {
+							return layout.Dimensions{}
+						}
+						return layout.Inset{Right: 6}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layoutIcon(gtx, 14)
+						})
+					}),
 					// Title doubles as the window drag handle.
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 						d := label(th, fmt.Sprintf("Touchy Tails  %d/%d online", online, total), 11, colText)(gtx)

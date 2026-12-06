@@ -1,3 +1,5 @@
 -Compile like that:
 go build -ldflags="-H=windowsgui" -o .
 go build -ldflags="-s -w -H=windowsgui" .
+
+go get github.com/biessek/golang-ico
