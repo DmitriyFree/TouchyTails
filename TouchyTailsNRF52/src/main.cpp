@@ -383,25 +383,23 @@ static void ledTask(void*) {
       continue;
     }
 
-    // Play the current pattern. New requests interrupt it at step boundaries.
+    // Play the current pattern. New patterns interrupt it; wake-only events are ignored.
     bool interrupted = false;
-
-    for (uint8_t i = 0; i < active.len; i++) {
+    for (uint8_t i = 0; i < active.len && !interrupted; i++) {
       setLed(active.seq[i].color);
-
-      LedPattern pending;
-
-      if (xQueueReceive(
-            ledQueue,
-            &pending,
-            pdMS_TO_TICKS(active.seq[i].ms)
-          ) == pdTRUE) {
-        active = pending;
-        interrupted = true;
-        break;
+      const TickType_t end = xTaskGetTickCount() + pdMS_TO_TICKS(active.seq[i].ms);
+      for (;;) {
+        const int32_t remaining = (int32_t)(end - xTaskGetTickCount());
+        if (remaining <= 0) break;
+        LedPattern pending;
+        if (xQueueReceive(ledQueue, &pending, (TickType_t)remaining) == pdTRUE &&
+            pending.seq != nullptr) {
+          active = pending;
+          interrupted = true;
+          break;
+        }
       }
     }
-
     if (!interrupted) {
       setLed(C_OFF);
       active = {nullptr, 0};
