@@ -53,6 +53,14 @@ func (gui *GUIState) requestSync() {
 	gui.window.Invalidate()
 }
 
+// windowHeight is the normal window height, taller while the console is shown.
+func (gui *GUIState) windowHeight() int {
+	if gui.showConsole {
+		return winH + consoleH
+	}
+	return winH
+}
+
 func (gui *GUIState) toggleWindow() {
 	if gui.visible.Load() {
 		gui.hideWindow()
@@ -106,6 +114,12 @@ func run(w *app.Window, gui *GUIState) error {
 		switch e := ev.(type) {
 		case app.DestroyEvent:
 			return e.Err
+		case app.ConfigEvent:
+			// Double-clicking the drag area maximizes the window, and with no
+			// native title bar there is no way back. Snap straight back.
+			if e.Config.Mode == app.Maximized {
+				w.Option(app.Windowed.Option(), app.Size(unit.Dp(winW), unit.Dp(gui.windowHeight())))
+			}
 		case app.FrameEvent:
 			gtx := app.NewContext(&ops, e)
 			paint.Fill(gtx.Ops, color.NRGBA{R: 20, G: 20, B: 22, A: 255})
@@ -137,14 +151,13 @@ func drawUI(gtx layout.Context, th *material.Theme, gui *GUIState) layout.Dimens
 	}
 	if gui.logBtn.Clicked(gtx) {
 		gui.showConsole = !gui.showConsole
-		h := winH
-		if gui.showConsole {
-			h += consoleH
-		}
-		gui.window.Option(app.Size(unit.Dp(winW), unit.Dp(h)))
+		gui.window.Option(app.Size(unit.Dp(winW), unit.Dp(gui.windowHeight())))
 	}
 	if gui.hideBtn.Clicked(gtx) {
-		gui.hideWindow()
+		// Must not run on the frame goroutine: ShowWindow(SW_HIDE) makes Windows
+		// call Gio's window proc synchronously, which waits for this very
+		// goroutine to process events, so the UI freezes (logs keep running).
+		go gui.hideWindow()
 	}
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
