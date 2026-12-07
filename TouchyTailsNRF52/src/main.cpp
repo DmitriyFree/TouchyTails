@@ -25,7 +25,9 @@ using namespace Adafruit_LittleFS_Namespace;
 #define CHAR_UUID16             0xAB01
 #define CONFIG_CHAR_UUID16       0xAB02
 
-#define TX_POWER_DBM            0
+#define DEFAULT_TX_POWER_DBM    0
+#define MIN_TX_POWER_DBM       -8
+#define MAX_TX_POWER_DBM        8
 
 #define CONN_INTERVAL_MIN       16      // 20 ms
 #define CONN_INTERVAL_MAX       32      // 40 ms
@@ -129,6 +131,7 @@ static uint8_t pwmDuty = 0;
 
 // Runtime motor strength, loaded from internal flash at boot.
 static float motorScale = DEFAULT_MOTOR_SCALE;
+static int8_t txPowerDbm = DEFAULT_TX_POWER_DBM;
 static bool configFSReady = false;
 
 static inline void markActivity() {
@@ -203,6 +206,42 @@ static const LedStep SEQ_DISC_OTHER[] = {
   {C_MAGENTA, 60}, {C_OFF, 100},
   {C_MAGENTA, 60}
 };
+
+static bool isValidTxPower(long dbm) {
+  switch (dbm) {
+    case -40:
+    case -20:
+    case -16:
+    case -12:
+    case -8:
+    case -4:
+    case 0:
+    case 3:
+    case 4:
+    case 5:
+    case 6:
+    case 7:
+    case 8:
+      return true;
+
+    default:
+      return false;
+  }
+}
+
+static void applyTxPower() {
+  // Set advertising transmit power.
+  Bluefruit.setTxPower(txPowerDbm);
+
+  // Also update the active BLE connection.
+  if (connHandle != BLE_CONN_HANDLE_INVALID) {
+    sd_ble_gap_tx_power_set(
+      BLE_GAP_TX_POWER_ROLE_CONN,
+      connHandle,
+      txPowerDbm
+    );
+  }
+}
 
 // ============================================================================
 // MOTOR PWM
@@ -343,72 +382,117 @@ static uint8_t batteryColor() {
 // ============================================================================
 
 #define CONFIG_FILE_PATH "/touchytails.cfg"
-#define CONFIG_VERSION   1
+#define CONFIG_VERSION   2
+
+static void resetConfiguration() {
+  motorScale = DEFAULT_MOTOR_SCALE;
+  txPowerDbm = DEFAULT_TX_POWER_DBM;
+}
 
 static bool loadConfiguration() {
+  resetConfiguration();
+
   if (!configFSReady || !InternalFS.exists(CONFIG_FILE_PATH)) {
-    motorScale = DEFAULT_MOTOR_SCALE;
     return false;
   }
 
   File file(InternalFS);
+
   if (!file.open(CONFIG_FILE_PATH, FILE_O_READ)) {
-    motorScale = DEFAULT_MOTOR_SCALE;
     return false;
   }
 
-  char buffer[24] = {0};
+  char buffer[32] = {0};
   const int count = file.read(buffer, sizeof(buffer) - 1);
   file.close();
 
-  if (count <= 0) {
-    motorScale = DEFAULT_MOTOR_SCALE;
-    return false;
-  }
+  if (count <= 0) return false;
 
   buffer[count] = '\0';
 
-  // Versioned, human-readable record: "1,50"
-  if (buffer[0] != ('0' + CONFIG_VERSION) || buffer[1] != ',') {
-    motorScale = DEFAULT_MOTOR_SCALE;
-    return false;
-  }
-
   char* end = nullptr;
-  const long percent = strtol(buffer + 2, &end, 10);
+  const long version = strtol(buffer, &end, 10);
 
-  if (end == buffer + 2 || (*end != '\0' && *end != '\n' && *end != '\r') ||
-      percent < 0 || percent > 100) {
-    motorScale = DEFAULT_MOTOR_SCALE;
+  if (end == buffer || *end != ',') {
+    resetConfiguration();
     return false;
   }
 
-  motorScale = (float)percent / 100.0f;
+  char* motorText = end + 1;
+  const long motorPercent = strtol(motorText, &end, 10);
+
+  if (end == motorText ||
+      motorPercent < 0 || motorPercent > 100) {
+    resetConfiguration();
+    return false;
+  }
+
+  long power = DEFAULT_TX_POWER_DBM;
+
+  if (version == 1) {
+    // Legacy format: 1,motorPercent
+    if (*end != '\0' && *end != '\n' && *end != '\r') {
+      resetConfiguration();
+      return false;
+    }
+  }
+  else if (version == CONFIG_VERSION) {
+    if (*end != ',') {
+      resetConfiguration();
+      return false;
+    }
+
+    char* powerText = end + 1;
+    power = strtol(powerText, &end, 10);
+
+    if (end == powerText ||
+        (*end != '\0' && *end != '\n' && *end != '\r') ||
+        !isValidTxPower(power)) {
+      resetConfiguration();
+      return false;
+    }
+  }
+  else {
+    resetConfiguration();
+    return false;
+  }
+
+  motorScale = (float)motorPercent / 100.0f;
+  txPowerDbm = (int8_t)power;
+
   return true;
 }
 
-static bool saveConfiguration(float scale) {
+static bool saveConfiguration(float scale, int8_t power) {
   if (!configFSReady) return false;
 
   const int percent = (int)(scale * 100.0f + 0.5f);
-  char buffer[16];
+
+  char buffer[32];
+
   const int len = snprintf(
     buffer,
     sizeof(buffer),
-    "%d,%d",
+    "%d,%d,%d",
     CONFIG_VERSION,
-    percent
+    percent,
+    power
   );
 
-  if (len <= 0 || len >= (int)sizeof(buffer)) return false;
+  if (len <= 0 || len >= (int)sizeof(buffer)) {
+    return false;
+  }
 
-  // LittleFS FILE_O_WRITE appends to an existing file, so replace it first.
+  // LittleFS FILE_O_WRITE appends to an existing file.
   if (InternalFS.exists(CONFIG_FILE_PATH)) {
     if (!InternalFS.remove(CONFIG_FILE_PATH)) return false;
   }
 
   File file(InternalFS);
-  if (!file.open(CONFIG_FILE_PATH, FILE_O_WRITE)) return false;
+
+  if (!file.open(CONFIG_FILE_PATH, FILE_O_WRITE)) {
+    return false;
+  }
 
   const size_t written = file.write(
     (const uint8_t*)buffer,
@@ -416,6 +500,7 @@ static bool saveConfiguration(float scale) {
   );
 
   file.close();
+
   return written == (size_t)len;
 }
 
@@ -427,6 +512,7 @@ static bool saveConfiguration(float scale) {
 static const uint8_t CAP_BATTERY = 0x01;
 static const uint8_t CAP_PERSISTENT_CONFIG = 0x02;
 static const uint8_t CAP_RUNTIME_MOTOR_SCALE = 0x04;
+static const uint8_t CAP_RUNTIME_TX_POWER = 0x08;
 
 // Approximate resting-voltage lookup for a typical single-cell LiPo.
 // Battery percentage is an estimate; voltage is also reported so the host
@@ -438,28 +524,60 @@ static uint8_t batteryPercentFromVoltage(float voltage) {
     3.30f, 3.50f, 3.60f, 3.65f, 3.70f, 3.75f,
     3.80f, 3.85f, 3.90f, 4.00f, 4.10f, 4.20f
   };
+
   static const uint8_t percent[] = {
     0, 5, 10, 15, 20, 30,
     40, 50, 60, 75, 90, 100
   };
 
-  if (voltage <= volts[0]) return percent[0];
-  if (voltage >= volts[11]) return percent[11];
+  float value = 0.0f;
 
-  for (uint8_t i = 1; i < 12; i++) {
-    if (voltage <= volts[i]) {
-      const float fraction =
-        (voltage - volts[i - 1]) / (volts[i] - volts[i - 1]);
+  if (voltage <= volts[0]) {
+    value = percent[0];
+  }
+  else if (voltage >= volts[11]) {
+    value = percent[11];
+  }
+  else {
+    for (uint8_t i = 1; i < 12; i++) {
+      if (voltage <= volts[i]) {
+        const float fraction =
+          (voltage - volts[i - 1]) /
+          (volts[i] - volts[i - 1]);
 
-      const float value =
-        percent[i - 1] +
-        fraction * (percent[i] - percent[i - 1]);
+        value =
+          percent[i - 1] +
+          fraction * (percent[i] - percent[i - 1]);
 
-      return (uint8_t)(value + 0.5f);
+        break;
+      }
     }
   }
 
-  return 100;
+  // Calibration: the previously observed full-charge reading
+  // was approximately 94%. Normalize that reading to 100%.
+  value = value * (100.0f / 94.0f);
+
+  if (value > 100.0f) value = 100.0f;
+  if (value < 0.0f) value = 0.0f;
+
+  return (uint8_t)(value + 0.5f);
+}
+
+static void sendTxPowerInfo() {
+  char message[12];
+
+  const int len = snprintf(
+    message,
+    sizeof(message),
+    "P,%d",
+    txPowerDbm
+  );
+
+  if (len > 0 && len < (int)sizeof(message)) {
+    configChr.write(message, (uint16_t)len);
+    configChr.notify(message, (uint16_t)len);
+  }
 }
 
 static void sendConfigReply(const char* message) {
@@ -479,7 +597,8 @@ static void sendDeviceInfo() {
   const uint8_t capabilities =
     CAP_BATTERY |
     CAP_PERSISTENT_CONFIG |
-    CAP_RUNTIME_MOTOR_SCALE;
+    CAP_RUNTIME_MOTOR_SCALE |
+    CAP_RUNTIME_TX_POWER;
 
   char message[21];
   const int len = snprintf(
@@ -496,6 +615,7 @@ static void sendDeviceInfo() {
     configChr.write(message, (uint16_t)len);
     configChr.notify(message, (uint16_t)len);
   }
+  sendTxPowerInfo();
 }
 
 static void onConfigWrite(
@@ -546,13 +666,53 @@ static void onConfigWrite(
 
     motorScale = newScale;
 
-    if (!saveConfiguration(motorScale)) {
+    if (!saveConfiguration(motorScale, txPowerDbm)) {
       motorScale = oldScale;
       sendConfigReply("A,S,ERR");
       return;
     }
 
     sendConfigReply("A,S,OK");
+    sendDeviceInfo();
+    return;
+  }
+  
+  // T,<dBm> = set BLE transmit power.
+  if (buffer[0] == 'T' && buffer[1] == ',') {
+    char* end = nullptr;
+    const long power = strtol(buffer + 2, &end, 10);
+
+    if (end == buffer + 2 || *end != '\0' ||
+        !isValidTxPower(power)) {
+      sendConfigReply("A,T,ERR");
+      return;
+    }
+
+    if (!configFSReady) {
+      sendConfigReply("A,T,NOFS");
+      return;
+    }
+
+    const int8_t oldPower = txPowerDbm;
+    const int8_t newPower = (int8_t)power;
+
+    if (newPower == oldPower) {
+      sendConfigReply("A,T,OK");
+      sendTxPowerInfo();
+      return;
+    }
+
+    txPowerDbm = newPower;
+
+    if (!saveConfiguration(motorScale, txPowerDbm)) {
+      txPowerDbm = oldPower;
+      sendConfigReply("A,T,ERR");
+      return;
+    }
+
+    applyTxPower();
+
+    sendConfigReply("A,T,OK");
     sendDeviceInfo();
     return;
   }
@@ -813,6 +973,7 @@ static void onWrite(
 
 static void connectCb(uint16_t handle) {
   connHandle = handle;
+  applyTxPower();
 
 #if POWER_MODE == POWER_MODE_PERIODIC_ADV
   advWindowTimer.stop();
@@ -932,7 +1093,7 @@ void setup() {
   Bluefruit.autoConnLed(false);
   Bluefruit.begin(1, 0);
 
-  Bluefruit.setTxPower(TX_POWER_DBM);
+  applyTxPower();
   Bluefruit.setName(DEVICE_NAME);
 
 #if USE_DCDC
@@ -982,10 +1143,23 @@ void setup() {
   snprintf(
     initialInfo,
     sizeof(initialInfo),
-    "I,1,255,0,%u,07",
+    "I,1,255,0,%u,0F",
     initialScale
   );
+
   configChr.write(initialInfo);
+
+  // Initial transmit power information.
+  char initialPower[12];
+
+  snprintf(
+    initialPower,
+    sizeof(initialPower),
+    "P,%d",
+    txPowerDbm
+  );
+
+  configChr.write(initialPower);
 
   // Advertising.
   Bluefruit.Advertising.addFlags(
