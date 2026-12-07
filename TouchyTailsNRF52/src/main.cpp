@@ -209,10 +209,6 @@ static const LedStep SEQ_DISC_OTHER[] = {
 
 static bool isValidTxPower(long dbm) {
   switch (dbm) {
-    case -40:
-    case -20:
-    case -16:
-    case -12:
     case -8:
     case -4:
     case 0:
