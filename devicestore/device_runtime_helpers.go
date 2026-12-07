@@ -110,6 +110,23 @@ func (s *DeviceStore) SetDeviceMotorScale(id string, percent int) error {
 	return ble.SetMotorScale(percent)
 }
 
+// SetDeviceTxPower queues a persistent BLE transmit-power update.
+func (s *DeviceStore) SetDeviceTxPower(id string, dbm int) error {
+	s.mu.Lock()
+	dev := s.findUnlocked(id)
+	var ble *blemanager.BLEManager
+	if dev != nil {
+		ble = dev.BLEPtr
+	}
+	s.mu.Unlock()
+
+	if ble == nil {
+		return fmt.Errorf("device %q is not connected", id)
+	}
+
+	return ble.SetTxPower(dbm)
+}
+
 func (s *DeviceStore) findUnlocked(id string) *Device {
 	for _, d := range s.devices {
 		if d.ID == id {

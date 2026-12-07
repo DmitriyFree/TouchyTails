@@ -96,13 +96,15 @@ type DeviceUI struct {
 	nameEditor       widget.Editor
 	eventEditor      widget.Editor
 	motorScaleEditor widget.Editor
+	txPowerEditor    widget.Editor
 
-	enabledBtn     widget.Bool
-	expandBtn      widget.Clickable
-	beepBtn        widget.Clickable
-	removeBtn      widget.Clickable
-	requestInfoBtn widget.Clickable
-	applyScaleBtn  widget.Clickable
+	enabledBtn      widget.Bool
+	expandBtn       widget.Clickable
+	beepBtn         widget.Clickable
+	removeBtn       widget.Clickable
+	requestInfoBtn  widget.Clickable
+	applyScaleBtn   widget.Clickable
+	applyTxPowerBtn widget.Clickable
 
 	expanded bool // detail line (ID, battery, motor strength) visible
 	removed  bool // applied after the input pass
@@ -125,6 +127,15 @@ func newDeviceUI(d *devicestore.Device) *DeviceUI {
 		scale = strconv.Itoa(int(d.DeviceInfo.MotorScalePercent))
 	}
 	du.motorScaleEditor.SetText(scale)
+
+	du.txPowerEditor.SingleLine = true
+
+	txPower := "0"
+	if d.DeviceInfoValid && d.DeviceInfo.TxPowerValid {
+		txPower = strconv.Itoa(int(d.DeviceInfo.TxPowerDBm))
+	}
+
+	du.txPowerEditor.SetText(txPower)
 
 	du.enabledBtn.Value = d.Enabled
 	return du
@@ -153,6 +164,9 @@ func (du *DeviceUI) update(gtx layout.Context, gui *GUIState) {
 	}
 	if du.applyScaleBtn.Clicked(gtx) {
 		du.applyMotorScale(gui)
+	}
+	if du.applyTxPowerBtn.Clicked(gtx) {
+		du.applyTxPower(gui)
 	}
 	if du.removeBtn.Clicked(gtx) {
 		du.removed = true
@@ -216,6 +230,36 @@ func (du *DeviceUI) applyMotorScale(gui *GUIState) {
 		return
 	}
 	gui.console.append(fmt.Sprintf("Queued motor strength %d%% for %s", v, d.ID))
+}
+
+func (du *DeviceUI) applyTxPower(gui *GUIState) {
+	d := du.device
+
+	if !d.ManagementAvailable {
+		gui.console.append("TX power configuration is unavailable for " + d.ID)
+		return
+	}
+
+	v, err := strconv.Atoi(strings.TrimSpace(du.txPowerEditor.Text()))
+	if err != nil {
+		gui.console.append("TX power must be a valid integer")
+		return
+	}
+
+	switch v {
+	case -8, -4, 0, 3, 4, 5, 6, 7, 8:
+		// Valid.
+	default:
+		gui.console.append("TX power must be one of -8, -4, 0, 3, 4, 5, 6, 7, 8 dBm")
+		return
+	}
+
+	if err := gui.store.SetDeviceTxPower(d.ID, v); err != nil {
+		gui.console.append(fmt.Sprintf("Could not set TX power for %s: %v", d.ID, err))
+		return
+	}
+
+	gui.console.append(fmt.Sprintf("Queued TX power %d dBm for %s", v, d.ID))
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -474,32 +518,52 @@ func (du *DeviceUI) layoutMainRow(gtx layout.Context, th *material.Theme) layout
 func (du *DeviceUI) layoutDetails(gtx layout.Context, th *material.Theme) layout.Dimensions {
 	d := du.device
 	canConfigure := d.Online && d.ManagementAvailable
+	canSetTxPower := canConfigure &&
+		d.DeviceInfoValid &&
+		d.DeviceInfo.HasRuntimeTxPower()
 
 	return layout.Inset{Left: 34, Top: 1, Bottom: 2}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		children := []layout.FlexChild{
 			layout.Rigid(label(th, du.displayStatus()+" · "+d.ID, 10, colMuted)),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-					layout.Flexed(1, label(th, du.infoText(), 10, colMuted)),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						if !canConfigure {
-							return layout.Dimensions{}
-						}
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(box(38, func(gtx layout.Context) layout.Dimensions {
-								return field(gtx, th, &du.motorScaleEditor, "0-100")
-							})),
-							layout.Rigid(gap(2)),
-							layout.Rigid(label(th, "%", 10, colMuted)),
-							layout.Rigid(gap(4)),
-							layout.Rigid(miniBtn(th, &du.applyScaleBtn, "Set", false)),
-							layout.Rigid(gap(4)),
-							layout.Rigid(miniBtn(th, &du.requestInfoBtn, "Refresh", false)),
-						)
-					}),
+				flexChildren := []layout.FlexChild{
+					// Motor strength
+					layout.Rigid(box(38, func(gtx layout.Context) layout.Dimensions {
+						return field(gtx, th, &du.motorScaleEditor, "0-100")
+					})),
+					layout.Rigid(gap(2)),
+					layout.Rigid(label(th, "%", 10, colMuted)),
+					layout.Rigid(gap(3)),
+					layout.Rigid(miniBtn(th, &du.applyScaleBtn, "Set", false)),
+				}
+
+				if canSetTxPower {
+					flexChildren = append(flexChildren,
+						layout.Rigid(gap(8)),
+						layout.Rigid(box(34, func(gtx layout.Context) layout.Dimensions {
+							return field(gtx, th, &du.txPowerEditor, "-8..8")
+						})),
+						layout.Rigid(gap(2)),
+						layout.Rigid(label(th, "dBm", 10, colMuted)),
+						layout.Rigid(gap(3)),
+						layout.Rigid(miniBtn(th, &du.applyTxPowerBtn, "Set", false)),
+					)
+				}
+
+				// Refresh
+				flexChildren = append(flexChildren,
+					layout.Rigid(gap(4)),
+					layout.Rigid(miniBtn(th, &du.requestInfoBtn, "Refresh", false)),
 				)
+
+				return layout.Flex{
+					Axis:      layout.Horizontal,
+					Alignment: layout.Middle,
+				}.Layout(gtx, flexChildren...)
 			}),
-		)
+		}
+
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
 	})
 }
 
@@ -541,5 +605,9 @@ func (du *DeviceUI) infoText() string {
 	if info.HasRuntimeMotorScale() {
 		motor = fmt.Sprintf("%d%%", info.MotorScalePercent)
 	}
-	return fmt.Sprintf("Battery %s · Motor %s", battery, motor)
+	txPower := "--"
+	if info.HasRuntimeTxPower() && info.TxPowerValid {
+		txPower = fmt.Sprintf("%d dBm", info.TxPowerDBm)
+	}
+	return fmt.Sprintf("Battery %s · Motor %s · TX %s", battery, motor, txPower)
 }

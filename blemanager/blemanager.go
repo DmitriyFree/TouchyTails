@@ -32,6 +32,7 @@ const (
 	CapabilityBattery uint8 = 1 << iota
 	CapabilityPersistentConfig
 	CapabilityRuntimeMotorScale
+	CapabilityRuntimeTxPower
 )
 
 // DeviceInfo is the latest information reported by a TouchyTails device.
@@ -45,6 +46,8 @@ type DeviceInfo struct {
 	MotorScalePercent uint8
 	Capabilities      uint8
 	UpdatedAt         time.Time
+	TxPowerDBm        int8
+	TxPowerValid      bool
 }
 
 func (i DeviceInfo) HasBattery() bool {
@@ -61,6 +64,10 @@ func (i DeviceInfo) HasRuntimeMotorScale() bool {
 
 func (i DeviceInfo) BatteryKnown() bool {
 	return i.BatteryPercent <= 100 && i.BatteryMillivolts > 0
+}
+
+func (i DeviceInfo) HasRuntimeTxPower() bool {
+	return i.Capabilities&CapabilityRuntimeTxPower != 0
 }
 
 // BLEManager owns one device connection.
@@ -314,6 +321,15 @@ func (b *BLEManager) queueManagementCommand(command string) error {
 	}
 }
 
+// SetTxPower asks the device to persist a new BLE transmit power.
+func (b *BLEManager) SetTxPower(dbm int) error {
+	if !isValidTxPower(dbm) {
+		return fmt.Errorf("TX power must be one of -8, -4, 0, 3, 4, 5, 6, 7, 8 dBm")
+	}
+
+	return b.queueManagementCommand(fmt.Sprintf("T,%d", dbm))
+}
+
 // ManagementAvailable reports whether AB02 was discovered and notifications
 // were successfully enabled for this connection.
 func (b *BLEManager) ManagementAvailable() bool {
@@ -351,6 +367,15 @@ func (b *BLEManager) SetMessageHandler(handler func(string)) {
 	b.mu.Unlock()
 }
 
+func isValidTxPower(dbm int) bool {
+	switch dbm {
+	case -8, -4, 0, 3, 4, 5, 6, 7, 8:
+		return true
+	default:
+		return false
+	}
+}
+
 func (b *BLEManager) handleConfigNotification(buf []byte) {
 	message := strings.TrimSpace(strings.TrimRight(string(append([]byte(nil), buf...)), "\x00\r\n"))
 	if message == "" {
@@ -368,6 +393,36 @@ func (b *BLEManager) handleConfigNotification(buf []byte) {
 			handler(info)
 		}
 		return
+	}
+	// P,<dBm> = current BLE transmit power.
+	if strings.HasPrefix(message, "P,") {
+		parts := strings.Split(message, ",")
+		if len(parts) == 2 {
+			power, err := strconv.Atoi(parts[1])
+			if err == nil && isValidTxPower(power) {
+				b.mu.Lock()
+
+				b.info.TxPowerDBm = int8(power)
+				b.info.TxPowerValid = true
+
+				// The firmware normally sends I before P.
+				// Only publish a complete snapshot if I was received.
+				valid := b.infoValid
+				if valid {
+					b.info.UpdatedAt = time.Now()
+				}
+
+				info := b.info
+				handler := b.infoHandler
+
+				b.mu.Unlock()
+
+				if valid && handler != nil {
+					handler(info)
+				}
+				return
+			}
+		}
 	}
 
 	b.mu.Lock()
